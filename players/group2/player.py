@@ -9,10 +9,10 @@ zones, then feed in summer and breed in winter; offspring inherit the map.
   to the feeding zone;
 * a few behaviour genes are inherited with random mutation (a simple GA).
 
-Everything lives in this one file, in four sections:
+Sections:
   1. memory      - bit-packed state layout (JellyState)
   2. geometry    - torus maths, zone estimates, two-current routes
-  3. fallback    - memoryless behaviour for runs below REQUIRED_BYTES
+  3. Low memory    - runs below REQUIRED_BYTES; see low_memory.py
   4. player      - the Player2 decision logic
 """
 
@@ -28,6 +28,7 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
+from players.group2.low_memory import one_byte
 
 OCEAN_SIZE = 1000.0
 SPEEDS = tuple(d.speed for d in Depth)
@@ -97,7 +98,7 @@ CHORD_ZONE_CODES = {"feed": 1, "breed": 2, "pred": 3}
 #   spawn:        a point inside the breeding zone           -> +-512 km range
 OFFSET_POINTS = {"breed": (8, 2.0), "breed_inside": (9, 2.0), "spawn": (9, 2.0)}
 GENE_FIELDS = ("gene_spawn_dir", "gene_spawn_radius", "gene_buffer")
-FIELD_BITS = dict(LAYOUT)
+FIELD_BITS: dict[str, int] = dict(LAYOUT)
 
 
 # ---------------------------------------------------------------- quantising
@@ -442,17 +443,7 @@ def hold_step(
 # =========================================================================
 # 3. Fallback for runs with too little memory
 # =========================================================================
-def reactive_fallback(s: JellyfishSnapshot) -> Action:
-    """Memoryless fallback when the run gives less than REQUIRED_BYTES."""
-    if s.in_predator_zone:
-        return Action(Depth.SURFACE)
-    if s.in_feeding_zone and s.season == Season.SUMMER:
-        return Action(Depth.DEEP)
-    if s.in_breeding_zone and s.reproduction_capacity > 0:
-        return Action(Depth.DEEP)
-    return Action(Depth((s.day_of_year // 30) % 4))
-
-
+# See low_memory.py
 # =========================================================================
 # 4. Player
 # =========================================================================
@@ -490,9 +481,10 @@ MUTATION_RATE = 0.2
 class Player2(Player):
     """Learn currents, map the zones in 31 bytes, then feed and breed."""
 
-    def act(self, s: JellyfishSnapshot) -> Action:
+    def act(self, snapshot: JellyfishSnapshot) -> Action:
+        s = snapshot
         if self.memory_size < REQUIRED_BYTES:
-            return reactive_fallback(s)
+            return one_byte(self.rng, s)
 
         state = JellyState.load(s.memory)
         is_founder = s.birth_year == 1 and s.birth_day_of_year == 1
