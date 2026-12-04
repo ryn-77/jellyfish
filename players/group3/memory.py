@@ -9,6 +9,7 @@ and wrapped onto [-500, 500) km per axis (see navigation.wrap_centered).
 
 from __future__ import annotations
 
+import random
 import struct
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -26,6 +27,8 @@ TINY_COORDINATE_SCALE = 4.0
 PACKED64_BYTES = 64
 PACKED32_BYTES = 32
 PACKED16_BYTES = 16
+PACKED8_BYTES = 8
+PACKED4_BYTES = 4
 
 Point = tuple[float, float]
 
@@ -133,6 +136,8 @@ FLOAT_FORMATS = FieldFormats(tier="float")
 PACKED64_FORMATS = FieldFormats(tier="packed64", coordinate="h", heading="H")
 PACKED32_FORMATS = FieldFormats(tier="packed32", flags="H", coordinate="h", heading="B")
 PACKED16_FORMATS = FieldFormats(tier="packed16", flags="H", coordinate="h", heading="B")
+PACKED8_FORMATS = FieldFormats(tier="packed8")
+PACKED4_FORMATS = FieldFormats(tier="packed4")
 FALLBACK_FORMATS = FieldFormats(tier="fallback")
 
 
@@ -142,8 +147,10 @@ def choose_field_formats(memory_size: int) -> FieldFormats:
     64 bytes and up (but below the float layout) keep uint16 headings and
     int16 coordinates, including border scratch. 32 bytes quantizes headings
     to a byte and still stores both zone centers plus the predator. 16 bytes
-    keeps headings, position, and the two zone centers. Anything smaller is
-    the non-crashing fallback.
+    keeps headings, position, and the two zone centers. 8 bytes keeps a coarse
+    position, sentinel headings, and the feeding anchor. 4 bytes keeps an even
+    coarser position and headings plus the mode. Anything smaller is the
+    bearing / route / sweep pack, which does not use this dataclass.
     """
     if memory_size >= _float_layout_size():
         return FLOAT_FORMATS
@@ -153,6 +160,10 @@ def choose_field_formats(memory_size: int) -> FieldFormats:
         return PACKED32_FORMATS
     if memory_size >= PACKED16_BYTES:
         return PACKED16_FORMATS
+    if memory_size >= PACKED8_BYTES:
+        return PACKED8_FORMATS
+    if memory_size >= PACKED4_BYTES:
+        return PACKED4_FORMATS
     return FALLBACK_FORMATS
 
 
@@ -206,6 +217,10 @@ def required_memory_bytes(memory_size: int) -> int:
         return PACKED32_BYTES
     if formats.tier == "packed16":
         return PACKED16_BYTES
+    if formats.tier == "packed8":
+        return PACKED8_BYTES
+    if formats.tier == "packed4":
+        return PACKED4_BYTES
     return _float_layout_size()
 
 
@@ -774,8 +789,189 @@ def _read_packed16(raw_memory: bytearray) -> JellyfishMemory:
     return state
 
 
+# --------------------------------------------------------- packed8 / packed4
+def _encode_ocean_bin(value: float, bits: int, rng: random.Random | None) -> int:
+    """Quantize a centered coordinate onto ``2**bits`` ocean bins.
+
+    A value that already sits on a bin center is stored exactly. Otherwise a
+    random number generator rounds stochastically, so the snap does not drift
+    one way. Without a generator the nearest bin is used.
+    """
+    from math import floor
+
+    from players.group3.navigation import HALF_OCEAN_SIZE, OCEAN_SIZE, wrap_centered
+
+    bins = 1 << bits
+    scaled = (wrap_centered(value) + HALF_OCEAN_SIZE) / OCEAN_SIZE * bins
+    nearest = round(scaled)
+    if rng is None or abs(scaled - nearest) < 1e-6:
+        return nearest % bins
+    return floor(scaled + rng.random()) % bins
+
+
+def _decode_ocean_bin(raw: int, bits: int) -> float:
+    from players.group3.navigation import HALF_OCEAN_SIZE, OCEAN_SIZE, wrap_centered
+
+    bins = 1 << bits
+    return wrap_centered(raw / bins * OCEAN_SIZE - HALF_OCEAN_SIZE)
+
+
+def _encode_heading_sentinel(steps: int, bits: int, known: bool) -> int:
+    """0 means unseen. The other ``2**bits - 1`` codes are equal compass bins."""
+    if not known:
+        return 0
+    levels = (1 << bits) - 1
+    bin_index = (
+        (steps * levels + HEADING_STEPS_PER_CIRCLE // 2)
+        // HEADING_STEPS_PER_CIRCLE
+        % levels
+    )
+    return bin_index + 1
+
+
+def _decode_heading_sentinel(code: int, bits: int) -> tuple[int, bool]:
+    if code == 0:
+        return 0, False
+    levels = (1 << bits) - 1
+    return ((code - 1) * HEADING_STEPS_PER_CIRCLE) // levels, True
+
+
+def _eat_counter_fields(state: JellyfishMemory) -> tuple[bool, int]:
+    """Mature flag and the 7-bit counter shared by the 8-byte layout."""
+    mature = state.lifetime_eat_days >= 30
+    counter = state.summer_feed_days if mature else state.lifetime_eat_days
+    return mature, min(127, max(0, counter))
+
+
+def _apply_eat_counter(state: JellyfishMemory, mature: bool, counter: int) -> None:
+    if mature:
+        state.lifetime_eat_days = 30 + counter
+        state.summer_feed_days = counter
+    else:
+        state.lifetime_eat_days = counter
+        state.summer_feed_days = 0
+
+
+def _write_packed8(
+    raw_memory: bytearray,
+    state: JellyfishMemory,
+    rng: random.Random | None,
+    predator_instead: bool,
+) -> None:
+    """64 bits: position, sentinel headings, one anchor, mode, eat counter.
+
+    The anchor is the feeding entry point. ``predator_instead`` stores the
+    predator center in those bits so the camp can sit on ``safe_anchor``.
+    A zero word stays the uninitialized original.
+    """
+    mature, counter = _eat_counter_fields(state)
+    if predator_instead:
+        zone = state.zones[ZoneIndex.PREDATOR]
+        anchor = zone.center if zone.center_known else (0.0, 0.0)
+        anchor_known = zone.center_known
+    else:
+        anchor = (
+            state.feeding_entry_point if state.feeding_entry_point_known else (0.0, 0.0)
+        )
+        anchor_known = state.feeding_entry_point_known
+    word = _encode_ocean_bin(state.position[0], 8, rng)
+    word |= _encode_ocean_bin(state.position[1], 8, rng) << 8
+    for index, (steps, known) in enumerate(
+        zip(state.current_heading_steps, state.current_heading_known)
+    ):
+        code = _encode_heading_sentinel(steps, 6, known)
+        word |= code << (16 + 6 * index)
+    word |= _encode_ocean_bin(anchor[0], 6, rng) << 40
+    word |= _encode_ocean_bin(anchor[1], 6, rng) << 46
+    if anchor_known:
+        word |= 1 << 52
+    word |= (int(state.mode) & 0x7) << 53
+    if mature:
+        word |= 1 << 56
+    word |= (counter & 0x7F) << 57
+    raw_memory[:PACKED8_BYTES] = word.to_bytes(PACKED8_BYTES, "little")
+
+
+def _read_packed8(raw_memory: bytearray, predator_instead: bool) -> JellyfishMemory:
+    word = int.from_bytes(raw_memory[:PACKED8_BYTES], "little")
+    if word == 0:
+        return JellyfishMemory()
+    state = JellyfishMemory(is_initialized=True)
+    state.position = (
+        _decode_ocean_bin(word & 0xFF, 8),
+        _decode_ocean_bin((word >> 8) & 0xFF, 8),
+    )
+    steps: list[int] = []
+    known: list[bool] = []
+    for index in range(NUMBER_OF_DEPTHS):
+        code = (word >> (16 + 6 * index)) & 0x3F
+        heading_steps, heading_known = _decode_heading_sentinel(code, 6)
+        steps.append(heading_steps)
+        known.append(heading_known)
+    state.current_heading_steps = steps
+    state.current_heading_known = known
+    anchor = (
+        _decode_ocean_bin((word >> 40) & 0x3F, 6),
+        _decode_ocean_bin((word >> 46) & 0x3F, 6),
+    )
+    if word & (1 << 52):
+        if predator_instead:
+            zone = state.zones[ZoneIndex.PREDATOR]
+            zone.center_known = True
+            zone.center = anchor
+        else:
+            state.feeding_entry_point_known = True
+            state.feeding_entry_point = anchor
+    mode_value = (word >> 53) & 0x7
+    state.mode = Mode(mode_value if mode_value <= int(Mode.TRAVEL_TO_FEEDING) else 0)
+    _apply_eat_counter(state, bool(word & (1 << 56)), (word >> 57) & 0x7F)
+    return state
+
+
+def _write_packed4(
+    raw_memory: bytearray, state: JellyfishMemory, rng: random.Random | None
+) -> None:
+    """32 bits: 6-bit position, 4-bit sentinel headings, 3-bit mode.
+
+    There is no feeding coordinate. Home is the origin, and leaving the
+    feeding zone starts the comb again.
+    """
+    word = _encode_ocean_bin(state.position[0], 6, rng)
+    word |= _encode_ocean_bin(state.position[1], 6, rng) << 6
+    for index, (steps, known) in enumerate(
+        zip(state.current_heading_steps, state.current_heading_known)
+    ):
+        code = _encode_heading_sentinel(steps, 4, known)
+        word |= code << (12 + 4 * index)
+    word |= (int(state.mode) & 0x7) << 28
+    raw_memory[:PACKED4_BYTES] = word.to_bytes(PACKED4_BYTES, "little")
+
+
+def _read_packed4(raw_memory: bytearray) -> JellyfishMemory:
+    word = int.from_bytes(raw_memory[:PACKED4_BYTES], "little")
+    if word == 0:
+        return JellyfishMemory()
+    state = JellyfishMemory(is_initialized=True)
+    state.position = (
+        _decode_ocean_bin(word & 0x3F, 6),
+        _decode_ocean_bin((word >> 6) & 0x3F, 6),
+    )
+    steps: list[int] = []
+    known: list[bool] = []
+    for index in range(NUMBER_OF_DEPTHS):
+        code = (word >> (12 + 4 * index)) & 0xF
+        heading_steps, heading_known = _decode_heading_sentinel(code, 4)
+        steps.append(heading_steps)
+        known.append(heading_known)
+    state.current_heading_steps = steps
+    state.current_heading_known = known
+    mode_value = (word >> 28) & 0x7
+    state.mode = Mode(mode_value if mode_value <= int(Mode.TRAVEL_TO_FEEDING) else 0)
+    return state
+
+
 # ------------------------------------------------------------ public interface
-def read_memory(raw_memory: bytearray) -> JellyfishMemory:
+def read_memory(raw_memory: bytearray, chart_predator: bool = False) -> JellyfishMemory:
     """Decode the raw bytes. Zeroed memory decodes to ``is_initialized=False``."""
     tier = choose_field_formats(len(raw_memory)).tier
     if tier == "float":
@@ -787,10 +983,19 @@ def read_memory(raw_memory: bytearray) -> JellyfishMemory:
         return _read_packed32(raw_memory)
     if tier == "packed16":
         return _read_packed16(raw_memory)
+    if tier == "packed8":
+        return _read_packed8(raw_memory, chart_predator)
+    if tier == "packed4":
+        return _read_packed4(raw_memory)
     return JellyfishMemory()
 
 
-def write_memory(raw_memory: bytearray, state: JellyfishMemory) -> None:
+def write_memory(
+    raw_memory: bytearray,
+    state: JellyfishMemory,
+    rng: random.Random | None = None,
+    chart_predator: bool = False,
+) -> None:
     """Encode ``state`` into the raw bytes in place (length never changes)."""
     tier = choose_field_formats(len(raw_memory)).tier
     if tier == "float":
@@ -802,3 +1007,7 @@ def write_memory(raw_memory: bytearray, state: JellyfishMemory) -> None:
         _write_packed32(raw_memory, state)
     elif tier == "packed16":
         _write_packed16(raw_memory, state)
+    elif tier == "packed8":
+        _write_packed8(raw_memory, state, rng, chart_predator)
+    elif tier == "packed4":
+        _write_packed4(raw_memory, state, rng)

@@ -53,11 +53,15 @@ def make_engine(start_positions, days, memory_size=MEMORY_SIZE, seed=0) -> Engin
     return Engine(ocean, [group], config, start_positions)
 
 
-def test_small_memory_falls_back_without_crashing():
-    engine = make_engine([(750.0, 700.0)], days=30, memory_size=8)
+def test_eight_byte_chart_learns_currents_without_crashing():
+    """8 bytes run Chart, not the old deep-only fallback."""
+    engine = make_engine([(750.0, 700.0)], days=4, memory_size=8)
     engine.run()
     assert engine.groups[0].error is None
-    assert engine.groups[0].alive[0].depth == Depth.DEEP
+    state = read_memory(engine.groups[0].alive[0].memory)
+    assert state.is_initialized
+    assert all(state.current_heading_known)
+    assert state.mode == Mode.COMB_SEARCH
 
 
 def test_originals_discover_all_currents_then_comb():

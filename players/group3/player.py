@@ -8,6 +8,7 @@ here is a pure function of (snapshot, decoded memory).
 from __future__ import annotations
 
 import contextvars
+import os
 import random
 from dataclasses import dataclass
 from math import hypot
@@ -38,6 +39,7 @@ from players.group3.schedule import (
     should_leave_for_feeding,
 )
 from players.group3.strategies import Strategies
+from players.group3.tiny import default_policy
 
 # Loitering jellyfish head back to their anchor beyond this distance.
 MAXIMUM_DISTANCE_FROM_ANCHOR_KM = 100.0
@@ -64,6 +66,8 @@ class _ActContext:
     strategies: Strategies
     memory_size: int
     rng: random.Random
+    # 8-byte chart tweak: the anchor bits hold the predator center.
+    chart_predator: bool = False
 
 
 _ACT: contextvars.ContextVar[_ActContext] = contextvars.ContextVar("group3_act")
@@ -73,25 +77,64 @@ def _ctx() -> _ActContext:
     return _ACT.get()
 
 
+def _resolve_tiny_policy(explicit: str | None, memory_size: int) -> str:
+    """Chart, route, or sweep. Unset follows the bake-off winners."""
+    if explicit is None:
+        explicit = os.environ.get("GROUP3_TINY")
+    if explicit is None or explicit.strip().lower() in ("", "auto"):
+        return default_policy(memory_size)
+    name = explicit.strip().lower()
+    if name not in ("chart", "route", "sweep"):
+        raise ValueError(f"unknown tiny policy {name!r}")
+    return name
+
+
 class Player3(Player):
     """Group 3's jellyfish policy (stateless: memory is `snapshot.memory`)."""
 
-    def __init__(self, memory_size, lifetime_days, rng, strategies=None):
+    def __init__(
+        self,
+        memory_size,
+        lifetime_days,
+        rng,
+        strategies=None,
+        tiny_policy=None,
+        tiny_tweak=None,
+    ):
         super().__init__(memory_size, lifetime_days, rng)
         # None reads GROUP3_STRATEGIES. Unset is season, predator, sprint, rim, and park.
         self.strategies = Strategies.resolve(strategies)
+        self.tiny_policy = _resolve_tiny_policy(tiny_policy, memory_size)
+        if tiny_tweak is None:
+            tiny_tweak = os.environ.get("GROUP3_TINY_TWEAK") == "1"
+        self.tiny_tweak = bool(tiny_tweak)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
+        # Below 16 bytes the geometric commute only fits at 4 and 8, and only
+        # for Chart. Route, Sweep, and the 1- and 2-byte bearings live in tiny.py.
+        if self.memory_size < 16 and not (
+            self.tiny_policy == "chart" and self.memory_size >= 4
+        ):
+            from players.group3.tiny import act as tiny_act
+
+            return tiny_act(
+                snapshot, self.rng, self.memory_size, self.tiny_policy, self.tiny_tweak
+            )
         if self.memory_size < required_memory_bytes(self.memory_size):
             # Not enough memory for this design: drift slowly, eat and breed.
             return Action(FALLBACK_DEPTH)
 
-        token = _ACT.set(_ActContext(self.strategies, self.memory_size, self.rng))
+        chart_predator = self.tiny_tweak and self.memory_size < 16
+        token = _ACT.set(
+            _ActContext(self.strategies, self.memory_size, self.rng, chart_predator)
+        )
         try:
-            state = read_memory(snapshot.memory)
+            state = read_memory(snapshot.memory, chart_predator=chart_predator)
             update_knowledge(state, snapshot)
             chosen_depth = choose_depth(state, snapshot)
-            write_memory(snapshot.memory, state)
+            write_memory(
+                snapshot.memory, state, self.rng, chart_predator=chart_predator
+            )
         finally:
             _ACT.reset(token)
         # Eating / reproducing are no-ops outside the right zone and season.
@@ -157,6 +200,16 @@ def initialize_newborn(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> N
     clear_plan(state)
     state.lifetime_eat_days = 0
     state.summer_feed_days = 0
+    # Tiny Chart keeps breeding at the birth origin. Rebase the inherited map
+    # into that frame. Larger layouts stay in the ancestor's frame.
+    if _ctx().memory_size < 16:
+        if state.feeding_entry_point_known:
+            state.feeding_entry_point = navigation.wrap_point(
+                navigation.torus_displacement(state.position, state.feeding_entry_point)
+            )
+        state.position = START_POSITION
+        for zone in state.zones:
+            zone.center_known = False
     remember_zone_membership(state, snapshot)
 
 
@@ -181,6 +234,9 @@ def record_feeding_entry_point(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> None:
     """Remember the first spot known to be inside the feeding zone."""
+    # 4-byte Chart has no anchor bits. The predator tweak spends them too.
+    if _ctx().memory_size < 8 or _ctx().chart_predator:
+        return
     if snapshot.in_feeding_zone and not state.feeding_entry_point_known:
         state.feeding_entry_point_known = True
         state.feeding_entry_point = state.position
@@ -202,6 +258,12 @@ def record_zone_border_crossings(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> None:
     """Detect entering / exiting each zone and try to pin down its center."""
+    # Below 16 bytes a border sample does not fit, so the center would be
+    # forgotten tomorrow. Keep yesterday's membership and skip the solve.
+    if _ctx().memory_size < 16:
+        for zone_index, is_inside in sensed_zone_membership(snapshot).items():
+            state.zones[zone_index].was_inside_yesterday = is_inside
+        return
     for zone_index, is_inside in sensed_zone_membership(snapshot).items():
         zone = state.zones[zone_index]
         crossed = is_inside != zone.was_inside_yesterday
@@ -377,15 +439,38 @@ def follow_plan(state: JellyfishMemory) -> Depth:
     return Depth(depth_index)
 
 
+# Tiny Chart replans every day for every jellyfish. Plans depend only on the
+# displacement and the headings, so a 1 km grid keeps that work from repeating.
+_TRAVEL_PLAN_CACHE: dict[tuple, navigation.MovementPlan | None] = {}
+
+
 def plan_travel_to(state: JellyfishMemory, destination: Point):
     """Travel plan from the current position, or None if nothing gets there.
 
     Routes through the predator zone are avoided when its center is known.
     """
     displacement = navigation.torus_displacement(state.position, destination)
-    return navigation.plan_travel(
-        displacement, current_velocities(state), predator_center_offset(state)
-    )
+    velocities = current_velocities(state)
+    predator = predator_center_offset(state)
+    if _ctx().memory_size < 16:
+        predator_key = (
+            None if predator is None else (round(predator[0]), round(predator[1]))
+        )
+        key = (
+            round(displacement[0]),
+            round(displacement[1]),
+            tuple(state.current_heading_steps),
+            predator_key,
+        )
+        if key in _TRAVEL_PLAN_CACHE:
+            return _TRAVEL_PLAN_CACHE[key]
+        # Plan the rounded inputs so the cache is a pure function of the key.
+        plan = navigation.plan_travel(key[:2], velocities, key[3])
+        if len(_TRAVEL_PLAN_CACHE) > 50000:
+            _TRAVEL_PLAN_CACHE.clear()
+        _TRAVEL_PLAN_CACHE[key] = plan
+        return plan
+    return navigation.plan_travel(displacement, velocities, predator)
 
 
 def predator_center_offset(state: JellyfishMemory) -> Point | None:
@@ -668,6 +753,10 @@ def _install_station_plan(
 
 
 def choose_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth:
+    # 8- and 4-byte Chart do not store the plan cursor. Age is a shared clock,
+    # so a repeating comb or loiter still advances.
+    if _ctx().memory_size < 16:
+        state.current_day_in_plan = snapshot.age_days
     if not stores_movement_plan(_ctx().memory_size):
         rebuild_unpersisted_plan(state, snapshot)
     sprinting = sprint_depth(state, snapshot)
@@ -905,6 +994,14 @@ def handle_at_feeding(
 ) -> Depth | None:
     """Wait for summer and feed; leave for the breeding zone once fed."""
     if try_leaving_feeding_for_breeding(state, snapshot):
+        return None
+    # 4-byte Chart cannot store the feeding anchor. Drifting out means search again.
+    if (
+        _ctx().memory_size < 16
+        and not snapshot.in_feeding_zone
+        and zone_anchor(state, ZoneIndex.FEEDING) is None
+    ):
+        begin_comb_search(state)
         return None
     return hold_station(state, snapshot, ZoneIndex.FEEDING)
 
