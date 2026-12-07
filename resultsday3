@@ -1,0 +1,30 @@
+run:uv run main.py --players 1 -J 20 -S 1.5 -T 1800 -M 1 --gui --map_path .\maps\group3\sheltered.json --max_population 10000000
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s) 
+Group 1             0     20       0     18     2        -         -    0.012
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 2             0     31      33     33    20        -         -    0.087
+
+
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 4             0     22      27     19    28        -         -    0.175
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 5             0     20       0      0    20        -         -    0.071
+
+roup           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 6             0     20       0     14     6        -         -    0.093
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 7             0     20       0      1    19        -         -    0.051
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 8             0     20       3     11    12        -         -    0.078
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 9            13     31      50     16    41        -         -    0.211
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 10            0     20       0      1    19        -         -    0.079
