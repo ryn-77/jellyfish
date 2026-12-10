@@ -6,10 +6,15 @@ zones, then feed in summer and breed in winter; offspring inherit the map.
 * all state fits in REQUIRED_BYTES (31) bytes of bit-packed memory; with less
   memory (down to SLAB_MIN_BYTES, 19) the same logic runs on a smaller layout
   (SLABS), and below that low_memory.py takes over;
+* from 19 bytes up (except exactly 31, which has no free bit), half the
+  founders run low_memory.navigate instead; the choice is the top bit of the
+  last byte, so babies inherit it and the side that suits the ocean takes over;
 * departures are timed so jellyfish reach breeding just as winter starts;
 * parents spawn at the point of the breeding zone closest (in travel days)
   to the feeding zone;
-* a few behaviour genes are inherited with random mutation (a simple GA).
+* a few behaviour genes are inherited with random mutation (a simple GA);
+* at lifespans of about a year births wait for the parent's last days, so
+  babies live into enough of their own winter to breed (Group 5's rule).
 
 Sections:
   1. memory      - bit-packed state layout (JellyState)
@@ -817,17 +822,67 @@ BUFFER_DAYS_PER_STEP = 3
 MUTATION_RATE = 0.2
 
 
+# Tuned Dec 8: holding births lifts lifespan-1 survival a lot, but already costs
+# survivors at 1.05 years and beyond, so only lifespans of about a year use it.
+SHORT_LIFE_DAYS = 370
+BIRTH_SLACK_DAYS = 2  # start a little early, in case we drift out of the zone
+
+
+def hold_births(action: Action, s: JellyfishSnapshot, lifetime_days: int) -> Action:
+    """Short lives: give birth on our last days alive this year (Group 5's rule).
+
+    A jellyfish lives exactly lifetime_days, so with a one-year lifespan a baby
+    born on winter day b dies on day b of the next winter and can breed only on
+    days 271..b-1. A baby born early in winter never breeds. Waiting costs the
+    baby nothing (it can't breed before next winter anyway), so hold births
+    until the days left (this year, or of our own life) are down to our
+    capacity plus a little slack.
+    Credit: Group 5's player (_short_lived / _days_left).
+    """
+    days_left = min(361 - s.day_of_year, lifetime_days - s.age_days)
+    if (
+        action.reproduce
+        and lifetime_days < SHORT_LIFE_DAYS
+        and s.season == Season.WINTER
+        and 0 < s.reproduction_capacity
+        and s.reproduction_capacity + BIRTH_SLACK_DAYS < days_left
+    ):
+        return Action(action.depth, reproduce=False)
+    return action
+
+
 class Player2(Player):
     """Learn currents, map the zones in 31 bytes, then feed and breed."""
 
     def __init__(self, memory_size: int, lifetime_days: int, rng: random.Random):
         super().__init__(memory_size, lifetime_days, rng)
         self.layout = layout_for(memory_size)  # fixed for the run, not per jellyfish
+        # Mixed runs: if the layout leaves the top bit of the last byte free (every
+        # size from 19 up except exactly 31), half the founders run navigate.
+        last = self.layout.table[-1] if self.layout else None
+        self.mixed = (
+            last is not None and last[1] + last[2].bit_length() < 8 * memory_size
+        )
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
+        return hold_births(self._act(snapshot), snapshot, self.lifetime_days)
+
+    def _act(self, snapshot: JellyfishSnapshot) -> Action:
         s = snapshot
         if self.layout is None:
             return navigate(self.rng, s)
+        if self.mixed:
+            # Each founder flips a coin: this planner, or low_memory.navigate. The
+            # choice is that free top bit, so babies inherit it and whichever side
+            # suits the ocean takes over. The planner never sets it.
+            founder = s.birth_year == 1 and s.birth_day_of_year == 1
+            if founder and s.age_days == 0 and self.rng.random() < 0.5:
+                s.memory[-1] |= 0x80
+            if s.memory[-1] & 0x80:  # navigator lineage: it uses the first 8 bytes
+                head = bytearray(s.memory[:8])
+                action = navigate(self.rng, s._replace(memory=head))
+                s.memory[:8] = head
+                return action
 
         state = JellyState.load(s.memory, self.layout)
         is_founder = s.birth_year == 1 and s.birth_day_of_year == 1

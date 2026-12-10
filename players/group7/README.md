@@ -61,8 +61,10 @@ calendar:
 | 32 B | 19 B layout | - |
 | 10-18 B | the same fields with less precision (10, 12 or 14 B layouts) | - |
 | 8-9 B | position 9, headings 6, food 6, predator 4 (63 bits) | - |
-| 4-7 B | smaller versions of the 8 B layout (4 B: position 6, headings 3, food 3) | - |
-| 1-3 B | no map: seasonal pacing that remembers which current found food and which found home, trying another after 48 fruitless days; the young inherit it | - |
+| 6-7 B | smaller versions of the 8 B layout | - |
+| 5 B | `four.py` as at 4 B, plus the breeding point relative to food (4 bits per axis, 62 km), noted whenever the jellyfish is in the breeding zone (newborns know it at birth); the trip home is planned, starting on day 211 | - |
+| 4 B | `four.py`: current headings (4 bits each) and the food centre relative to the jellyfish (7 bits per axis, about 8 km), no stored position; plus the current that found home (2 bits). Routes to food with the planner, hovers with the slowest current mix in a zone, and finds home like the 1-3 B strategy | - |
+| 1-3 B | no map (`tiny.py`), one byte: which current found food, which found home, and a hover partner. A founder spends its first days measuring the currents and picks the current that, ridden on a fixed share of days between Deep days, cancels Deep's drift. Inside a zone it hovers instead of drifting out; outside, it rides the current that found the zone, trying another now and then. The young inherit all of it | - |
 
 Grid sizes are worked out from the free bytes (`grid.memory_plan`), so any
 size in between (e.g. 128, 256, 512) gets the largest maps that fit.
@@ -123,7 +125,7 @@ Changes this round, each A/B tested before keeping:
   heavy_overlap 654 -> 1915);
 - seasonal fallback when currents lie in a 25 degree cone (collinear class
   maps 2-4 -> 30-46, Group 1: 34-48);
-- learned-current strategy for 1-3 B and a 4 B layout;
+- learned-current strategy for 1-3 B and a 4 B layout (later replaced by hovering, below);
 - birth timing (`timing.py`): a baby born on winter day b dies on day b of
   a later year, so with short lifespans early babies die before their own
   winter's births are done. Parents hold births (reproduce=False) until the
@@ -136,12 +138,62 @@ Changes this round, each A/B tested before keeping:
   1574 -> 1658 at 256 B; geometric mean +20-50%. Worth a byte even at 64 B
   (smaller layout, 1399 -> 1446).
 
+Tournament round (after the Dec 7 class merge; every group alone, mean rank
+against the class per config, 1 = best, J 5/10/40/100, S 1/1.5/2/15, random
+and class maps, 5-year horizon):
+- hovering at 1-4 B, modelled on Groups 1 and 4: a founder surveys the
+  currents for a partner that cancels Deep's drift, and every jellyfish
+  hovers inside the zone it needs instead of drifting out of it. It starts
+  looking for food on day 46 and heads home on day 241, and only rarely
+  switches search currents (each tuned over 96 configs). On 10 fresh
+  oceans: 1 B mean rank 5.88 -> 2.91, 2 B 5.50 -> 3.28, 3 B 5.03 -> 3.69
+  (4th-6th -> 1st at each); 4 B 5.25 -> 4.94 (4th; Groups 4 and 5, which
+  store positions, lead there).
+- 4 B (`four.py`), modelled on Group 4: headings plus food relative to us,
+  routed with our planner, hovering in zones, and a seasonal fallback when
+  all currents flow one way (without it the collinear maps went extinct).
+  Against hovering over 20 new random oceans x all 16 J/S settings: wins
+  168 to 110, mean population at 5 years 1426 -> 1748, typical (geometric
+  mean) 59 -> 128, alive 68% -> 82%. Against the class: mean rank 4.94 ->
+  3.97 on fresh oceans (4th -> 2nd, behind Group 5). On the class maps
+  hovering still does a little better (2.92 vs 3.44).
+- 5 B: the same strategy plus a home byte (breeding point relative to
+  food). Our 5 B map layout stored no predator and 3-bit headings, and 33%
+  of its jellyfish were eaten (14% for the class's best). Against it over
+  20 random oceans x 16 settings: wins 152 to 120, alive 61% -> 82%,
+  typical population 67 -> 187; the map layout still grows faster when it
+  survives (mean 2536 vs 2273). Against the class: mean rank 3.62 -> 3.56
+  (2nd -> 1st).
+- Predator handling (8 B and up). Searching founders now look 8 days ahead
+  and switch to a current that keeps clear of the predator estimate: a
+  straight ride wraps around the ocean and used to come back through the
+  same predator zone every few weeks. Once inside, the escape picks the
+  current that gets out soonest even if the centre estimate is 40 degrees
+  off (after Group 5). Together, over 368 configs (8 and 32 B, J 5/10, all
+  S, random and class maps): wins 116 to 93, mean population 5562 -> 5901,
+  alive 89% -> 92%, reaching 10J 299 -> 305 and 100J 268 -> 276; founders
+  eaten in their first half-year 20% -> 15% (53 oceans).
+- All of this round together, on the tournament grid (176 configs: every
+  memory size, J 5/10/40/100, S 1/1.5/2/15, random and class maps, cap
+  10000, rivals as of upstream a884da6): mean rank across final population,
+  10J day and 100J day 2.63 -> 2.14 (next best Group 4 at 3.44). In 22
+  tournament-style runs with all ten players at once we ranked 1st on every
+  metric (population 1.95, 10J 1.77, 100J 1.14).
+- Not adopted: an early first birth for short lifespans. At S = 1 we hold
+  births until the babies will live to breed (about day 331), which costs
+  about 50 days to 10J but builds far larger populations; giving 1-3 babies
+  early lost 102-138 of 184 configs. Also no change from varying the hold
+  track length (110-180 km) or hold radius (30-80 km).
+
 Tried and dropped: waiting nowhere upstream (-44% on hard oceans), slow
 drift when no route avoids the predator, a predator-free chord hold, a
 trip-time deadline for waiting upstream (-26%), random gene mutation at
 1 B, Levy (inverse-square) search run lengths (no change over 100 oceans), a
 farther first guess of the predator centre (no change), and low-discrepancy
-position rounding (mixed). At 4 B, a Group 4 style layout (food relative to
+position rounding (mixed). This round: staying put inside a zone instead of
+steering for its centre estimate (founders reaching full capacity 55% ->
+35%), Group 5's fixed Surface/Shallow search pair (no clear change), and
+search switch intervals of 6-35 days (no change). At 4 B, a Group 4 style layout (food relative to
 the jellyfish at 16 km, home relative to food, no stored position) held food
 better but lost home: the 6-bit relative point random-walks and home gets
 too few readings to correct it. 20 oceans: short 136 vs 195, long 2016 vs
@@ -191,7 +243,8 @@ wait point at the zone centre fixes this ocean but costs about 4% on the
 
 - `player.py`: daily loop, zone learning, mode logic
 - `planner.py`: routes, holding station
-- `tiny.py`: strategy for 1-3 B
+- `tiny.py`: hovering strategy for 1-3 B
+- `four.py`: strategy for 4-5 B
 - `timing.py`: when in winter to give birth
 - `bench.py`: run every group alone across seeds, memories and maps
 - `grid.py`: candidate-centre maps and the memory plan

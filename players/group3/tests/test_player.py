@@ -189,7 +189,8 @@ def test_baseline_does_not_draw_a_salt():
         1024, engine.config.lifetime_days, rng, "baseline"
     )
     engine.run()
-    assert rng.draws == 0
+    # The salt byte is part of the prefix, so an original draws it once.
+    assert rng.draws == 1
     assert engine.groups[0].error is None
 
 

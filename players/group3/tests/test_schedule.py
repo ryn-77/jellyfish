@@ -3,6 +3,7 @@
 import os
 
 from players.group3.schedule import (
+    ARRIVAL_MARGIN_DAYS_FEEDING,
     LAST_DAY_OF_SUMMER,
     LAST_DAY_OF_WINTER,
     SUMMER_START_DAY,
@@ -58,7 +59,11 @@ def test_shipped_default_includes_the_one_way_rescues():
 
 def test_feeding_departure_aims_at_the_start_of_summer():
     assert scheduled_departure_day(40, SUMMER_START_DAY, 5) == 46
-    assert should_leave_for_feeding(46, 40)
-    assert not should_leave_for_feeding(45, 40)
+    # Feeding leaves later than breeding: a 2-day margin puts a 40-day trip on day 49.
+    assert (
+        scheduled_departure_day(40, SUMMER_START_DAY, ARRIVAL_MARGIN_DAYS_FEEDING) == 49
+    )
+    assert should_leave_for_feeding(49, 40)
+    assert not should_leave_for_feeding(48, 40)
     # Still in winter: the window is next spring, so we hold.
     assert not should_leave_for_feeding(300, 40)

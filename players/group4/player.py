@@ -1,4 +1,4 @@
-from math import cos, floor, hypot, sin, tau
+from math import ceil, cos, floor, hypot, sin, sqrt, tau
 
 from core.action import Action
 from core.constants import OCEAN_SIZE, ZONE_RADIUS
@@ -6,7 +6,12 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
-from players.group4.one_byte import choose_depth
+from players.group4.high_memory import (
+    _DEPTHS,
+    _first_turn,
+)
+from players.group4.high_memory import choose_action as _high_memory_act
+from players.group4.one_byte import choose_depth as _one_byte_depth
 
 _CELL = OCEAN_SIZE / 256
 _RADIUS = ZONE_RADIUS / _CELL
@@ -15,7 +20,6 @@ _FOOD = 2
 _BREEDING = 4
 _PREDATOR = 6
 
-_DEPTHS = tuple(Depth)
 _SEARCH_DEPTHS = (
     Depth.SURFACE,
     Depth.SHALLOW,
@@ -24,6 +28,14 @@ _SEARCH_DEPTHS = (
 
 _SECTORS = 15
 
+# The route stores the destination bit, two depths, and the days left on each leg.
+_ROUTE = 8
+_STALLED = 11
+_CLOSEST = 12
+_HEADING_START = 13
+_HEADING_END = 17
+_ENTRY_RADIUS = 0.4 * _RADIUS
+
 
 def _wrap(x):
     return (x + 128) % 256 - 128
@@ -31,13 +43,6 @@ def _wrap(x):
 
 def _distance_sq(a, b):
     return _wrap(a[0] - b[0]) ** 2 + _wrap(a[1] - b[1]) ** 2
-
-
-def _first_turn(s):
-    # The initial fish act on their birth day. Offspring first act the next day.
-    return s.age_days == 0 or (
-        s.age_days == 1 and (s.birth_year, s.birth_day_of_year) != (1, 1)
-    )
 
 
 def _read_site(memory, offset):
@@ -66,7 +71,19 @@ def _forget_site(memory, offset):
     memory[offset + 1] = 0
 
 
-class Player4(Player):
+def _arrival_days(dx, dy, vx, vy):
+    """Find the first whole day within the target radius on a straight leg."""
+    speed_sq = vx * vx + vy * vy
+    closest = (dx * vx + dy * vy) / speed_sq
+    clearance = _ENTRY_RADIUS**2 - (dx * vy - dy * vx) ** 2 / speed_sq
+    if clearance < 0:
+        return None
+    span = sqrt(clearance / speed_sq)
+    first = max(1, ceil(closest - span))
+    return first if first <= closest + span else None
+
+
+class ReferencePlayer(Player):
     """Navigate with the zone locations that fit in memory."""
 
     # -----------------------------------------------------
@@ -139,6 +156,10 @@ class Player4(Player):
 
         return point
 
+    def _map_step(self, s, vx, vy):
+        # Use unbiased stochastic rounding for displacement in whole cells.
+        return floor(vx + self.rng.random()), floor(vy + self.rng.random())
+
     def _update_map(self, s, target, food_offset):
         """Keep all zone locations relative to our position."""
 
@@ -149,9 +170,7 @@ class Player4(Player):
         vx /= _CELL
         vy /= _CELL
 
-        # Unbiased stochastic rounding of displacement.
-        step_x = floor(vx + self.rng.random())
-        step_y = floor(vy + self.rng.random())
+        step_x, step_y = self._map_step(s, vx, vy)
 
         for site, inside in (
             (_FOOD, s.in_feeding_zone),
@@ -453,6 +472,9 @@ class Player4(Player):
         # No promising route found.
         return None
 
+    def _travel_to_zone(self, s, target, goal, waypoint, danger, currents):
+        return self._travel(waypoint, danger, currents)
+
     def _hold(self, goal, danger, currents):
         """Stay in a useful zone while avoiding predator drift."""
 
@@ -468,19 +490,24 @@ class Player4(Player):
             ),
         )
 
+    def _hold_zone(self, s, target, goal, danger, currents):
+        return self._hold(self._safe_goal(goal, danger), danger, currents)
+
     # -----------------------------------------------------
     # Exploration
     # -----------------------------------------------------
 
-    def _explore(self, s, currents, danger):
-        """Ride currents for sustained periods with randomness."""
-
-        candidates = [
+    def _search_candidates(self, s, currents, danger):
+        return [
             depth
             for depth in _SEARCH_DEPTHS
             if (depth not in currents or self._risk(danger, currents[depth]) == 0)
         ]
 
+    def _explore(self, s, currents, danger):
+        """Ride currents for sustained periods with randomness."""
+
+        candidates = self._search_candidates(s, currents, danger)
         if not candidates:
             # All faster currents appear dangerous.
             if currents:
@@ -564,7 +591,7 @@ class Player4(Player):
 
         size = len(s.memory)
         if size == 1:
-            return action(choose_depth(s, self.rng))
+            return action(_one_byte_depth(s, self.rng))
 
         # Store up to two heading bytes before the two food coordinates.
         food_offset = min(2, size - 2)
@@ -604,12 +631,11 @@ class Player4(Player):
         if goal is None:
             return action(self._explore(s, currents, danger))
 
-        safe_goal = self._safe_goal(goal, danger)
-
         # Already inside the desired zone.
         if inside:
-            return action(self._hold(safe_goal, danger, currents))
+            return action(self._hold_zone(s, target, goal, danger, currents))
 
+        safe_goal = self._safe_goal(goal, danger)
         # Avoid getting stuck at an inaccurate safe waypoint.
         if hypot(*safe_goal) < 0.08 * _RADIUS:
             safe_goal = goal
@@ -618,7 +644,7 @@ class Player4(Player):
         # when the map stores the full predator coordinates.
         waypoint = safe_goal if size == 7 else self._detour(safe_goal, danger)
 
-        depth = self._travel(waypoint, danger, currents)
+        depth = self._travel_to_zone(s, target, goal, waypoint, danger, currents)
 
         if size == 7 and danger is not None and depth is None:
             depth = self._drift_toward(s, goal, False, currents)
@@ -627,3 +653,111 @@ class Player4(Player):
             depth = self._explore(s, currents, danger)
 
         return action(depth)
+
+
+class Player4(ReferencePlayer):
+    """Tiered policy: 1-31B legacy strategies, 32-1024B high-memory engine."""
+
+    _route_min_memory = _HEADING_END
+    _high_memory_min = 32
+
+    def act(self, s: JellyfishSnapshot) -> Action:
+        if type(self) is Player4 and len(s.memory) >= self._high_memory_min:
+            return _high_memory_act(s, self.lifetime_days, self.rng)
+        return super().act(s)
+
+    def _observe_currents(self, s, heading_bytes):
+        if len(s.memory) >= _HEADING_END:
+            s.memory[_HEADING_START + s.depth] = round(s.heading * 256 / 360) % 256
+        return super()._observe_currents(s, heading_bytes)
+
+    def _update_map(self, s, target, food_offset):
+        super()._update_map(s, target, food_offset)
+        if len(s.memory) < self._route_min_memory:
+            return
+        memory = s.memory
+        goal = _read_site(memory, target)
+        inside = s.in_breeding_zone if target == _BREEDING else s.in_feeding_zone
+        if (
+            goal is None
+            or inside
+            or s.in_predator_zone
+            or _first_turn(s)
+            or (memory[_ROUTE] & 1) != int(target == _BREEDING)
+        ):
+            memory[_ROUTE:_HEADING_START] = bytes(
+                (int(target == _BREEDING), 0, 0, 0, 255)
+            )
+
+    def _safe_leg(self, danger, x, y, vx, vy, days):
+        return danger is None or all(
+            self._risk(danger, (x + step * vx, y + step * vy)) == 0
+            for step in range(1, days + 1)
+        )
+
+    def _route(self, goal, danger, currents):
+        best_days = 55
+        best_route = None
+        for first, (vx, vy) in currents.items():
+            for first_days in (0, 4, 8, 16, 24, 32):
+                if first_days >= best_days:
+                    break
+                x, y = vx * first_days, vy * first_days
+                dx, dy = _wrap(goal[0] - x), _wrap(goal[1] - y)
+                if (
+                    first_days
+                    and hypot(dx, dy) <= _ENTRY_RADIUS
+                    and self._safe_leg(danger, 0, 0, vx, vy, first_days)
+                ):
+                    best_days = first_days
+                    best_route = first, first_days, first, 0
+                for second, (wx, wy) in currents.items():
+                    second_days = _arrival_days(dx, dy, wx, wy)
+                    if second_days is None or first_days + second_days >= best_days:
+                        continue
+                    if self._safe_leg(
+                        danger, 0, 0, vx, vy, first_days
+                    ) and self._safe_leg(danger, x, y, wx, wy, second_days):
+                        best_days = first_days + second_days
+                        best_route = first, first_days, second, second_days
+        return best_route
+
+    def _travel_to_zone(self, s, target, goal, waypoint, danger, currents):
+        memory = s.memory
+        if len(memory) >= self._route_min_memory:
+            distance = round(hypot(*goal))
+            if distance + 6 < memory[_CLOSEST]:
+                memory[_CLOSEST] = distance
+                memory[_STALLED] = 0
+            elif not (memory[_ROUTE + 1] or memory[_ROUTE + 2]):
+                memory[_STALLED] += 1
+                if memory[_STALLED] >= 16:
+                    memory[_STALLED] = 0
+                    planned_currents = currents
+                    if len(memory) >= _HEADING_END:
+                        planned_currents = {}
+                        for depth in currents:
+                            angle = memory[_HEADING_START + depth] * tau / 256
+                            speed = depth.speed / _CELL
+                            planned_currents[depth] = (
+                                speed * sin(angle),
+                                -speed * cos(angle),
+                            )
+                        planned_currents[s.depth] = currents[s.depth]
+                    route = self._route(goal, danger, planned_currents)
+                    if route is not None:
+                        first, first_days, second, second_days = route
+                        memory[_ROUTE] = (
+                            (memory[_ROUTE] & 1) | (first << 1) | (second << 3)
+                        )
+                        memory[_ROUTE + 1] = first_days
+                        memory[_ROUTE + 2] = second_days
+            for slot, shift in ((1, 1), (2, 3)):
+                if memory[_ROUTE + slot]:
+                    depth = Depth((memory[_ROUTE] >> shift) & 3)
+                    if self._risk(danger, currents[depth]) == 0:
+                        memory[_ROUTE + slot] -= 1
+                        return depth
+                    memory[_ROUTE + 1] = memory[_ROUTE + 2] = 0
+                    break
+        return super()._travel_to_zone(s, target, goal, waypoint, danger, currents)

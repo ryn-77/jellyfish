@@ -105,6 +105,32 @@ def velocities_from_heading_steps(heading_steps_per_depth: list[int]) -> list[Po
     ]
 
 
+def classify_currents(heading_steps: list[int], known: list[bool]) -> str:
+    """``one``, ``opposite``, ``general``, or ``unknown``.
+
+    Bins are 24 degrees. One bin is a shared heading. Exactly two bins at
+    least six bins apart are a pair of opposite lanes. Anything else can steer.
+    """
+    if len(known) < NUMBER_OF_DEPTHS or not all(known[:NUMBER_OF_DEPTHS]):
+        return "unknown"
+    sector_count = 15
+    codes = []
+    for steps in heading_steps[:NUMBER_OF_DEPTHS]:
+        degrees = (steps % HEADING_STEPS_PER_CIRCLE) * 360.0 / HEADING_STEPS_PER_CIRCLE
+        codes.append(int(degrees // (360.0 / sector_count)) % sector_count)
+    lanes = sorted(set(codes))
+    if len(lanes) == 1:
+        return "one"
+    if len(lanes) == 2:
+        span = min(
+            (lanes[1] - lanes[0]) % sector_count,
+            (lanes[0] - lanes[1]) % sector_count,
+        )
+        if span >= 6:
+            return "opposite"
+    return "general"
+
+
 # ------------------------------------------------------- zone center estimate
 def approximate_border_point(position_after_crossing: Point, velocity: Point) -> Point:
     """Border point of a crossing detected today: halfway along yesterday's drift."""

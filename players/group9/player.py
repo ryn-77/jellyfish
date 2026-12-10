@@ -51,6 +51,8 @@ PREDATOR_HOLDING_PENALTY = 1000
 SEARCH_SWEEP_DAYS = 25
 SEARCH_LANE_SPACING_KM = 333
 MAXIMUM_SIDEWAYS_DAYS = 60
+PACKED_AXIS_BINS = 15
+PACKED_AXIS_STEP = 180 // PACKED_AXIS_BINS
 
 
 def wants_to_breed(snapshot: JellyfishSnapshot) -> bool:
@@ -290,11 +292,40 @@ def update_position(snapshot: JellyfishSnapshot, offsets: FieldOffsets) -> Point
     return position
 
 
+def newborn_should_sleep(snapshot: JellyfishSnapshot) -> bool:
+    """Learn Surface and Deep axes in byte 1 and decide whether to wait."""
+    memory = snapshot.memory
+    if snapshot.depth in (Depth.SURFACE, Depth.DEEP):
+        # Use the low four bits for Surface and the high four bits for Deep.
+        shift = 0 if snapshot.depth == Depth.SURFACE else 4
+        if not (memory[1] & (15 << shift)):
+            axis = snapshot.heading % 180
+            code = 1 + round(axis / PACKED_AXIS_STEP) % PACKED_AXIS_BINS
+            memory[1] |= code << shift
+
+    surface, deep = memory[1] & 15, memory[1] >> 4
+    if (
+        surface
+        and deep
+        and snapshot.season is Season.WINTER
+        and snapshot.birth_year == snapshot.year
+        and snapshot.birth_day_of_year > 3 * DAYS_PER_SEASON
+        and not snapshot.in_predator_zone
+    ):
+        # Directions along the same axis can point the same or opposite ways.
+        difference = (surface - deep) * PACKED_AXIS_STEP
+        return abs((difference + 90) % 180 - 90) <= 45
+    return False
+
+
 class Player9(CompactPolicy):
     """One stateless policy instance serves every living Group 9 jellyfish."""
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
-        if len(snapshot.memory) < REQUIRED_MEMORY:
+        memory_size = len(snapshot.memory)
+        if memory_size < REQUIRED_MEMORY:
+            if 2 <= memory_size < 8 and newborn_should_sleep(snapshot):
+                return Action(Depth.DEEP)
             return super().act(snapshot)
         memory, offsets = snapshot.memory, memory_offsets(snapshot.memory)
         position = update_position(snapshot, offsets)

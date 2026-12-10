@@ -1,7 +1,13 @@
-"""Adaptive strategy for Player 6: one memory layout that grows with every byte.
+"""Small-memory strategy for Player 6 (1-7 bytes).
 
-See DESIGN.md. The layout depends only on the memory size, so it is computed
-once per player; every jellyfish's own state lives in its memory.
+Strategies by memory size, in order:
+    1-3 bytes   genome mode: evolved route depths, selection does the search
+    4-5 bytes   vector mode, drop-breeding: feeding vector + precise headings
+    6-7 bytes   vector mode: feeding and breeding vectors + headings
+
+One memory layout grows with every byte. The layout depends only on the
+memory size, so it is computed once per player; every jellyfish's own
+state lives in its memory.
 
 Memory is a little-endian bit field (the "header"), followed, when it fits,
 by a byte-aligned grid of 1-bit cells ("predator sensed here").
@@ -26,7 +32,6 @@ from math import cos, floor, hypot, isqrt, radians, sin, sqrt
 from core.depth import Depth
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
-from players.group6.compact import CompactBrain
 
 _WORLD = 1000.0
 _RADIUS = 200.0
@@ -52,6 +57,9 @@ _TABLE = {
 _PLANNER_HEADING_BITS = 5
 _MIN_GRID_CELLS = 16  # 4 x 4 cells of 250 km
 _MAX_GENE = 8
+_TIME_CELL_KM = 2.0  # travel times are cached on a grid this fine
+_RING = tuple((cos(radians(a)), sin(radians(a))) for a in range(0, 360, 30))
+_UNREACHABLE_DAYS = 10_000.0
 
 
 @dataclass(frozen=True)
@@ -163,6 +171,23 @@ def make_layout(memory: int, single: bool = False) -> Layout:
             gene=gene,
             gene2=gene2,
         )
+    if single and memory == 5:
+        # Fix 1 Dec 7: 5 B drop-breeding test. Only the feeding vector;
+        # freed bits buy h=3 headings. The relative-offset breeding layout
+        # converts food to births badly (10.9 births per 1000 eat-days).
+        v, r, h, predator, d = 8, 3, 3, False, 0
+        gene, gene2 = _genes(total - _bits(v, r, h, predator, False, d, True))
+        return Layout(
+            memory,
+            v=v,
+            r=r,
+            h=h,
+            predator=predator,
+            d=d,
+            single=True,
+            gene=gene,
+            gene2=gene2,
+        )
     if memory in _TABLE:
         v, r, h, predator, d = _TABLE[memory]
         gene, gene2 = _genes(total - _bits(v, r, h, predator, False, d))
@@ -210,7 +235,7 @@ def make_layout(memory: int, single: bool = False) -> Layout:
     )
 
 
-class AdaptiveBrain(CompactBrain):
+class AdaptiveBrain:
     """Decides a depth from a memory laid out by `make_layout`."""
 
     hint_explore_chance = 0.03  # per day, leave a hinted depth to explore
@@ -226,18 +251,40 @@ class AdaptiveBrain(CompactBrain):
     torus_travel = True  # 3-7 B with headings: choose rides that wrap around (confirmed Dec 6: +0.68 avg at 6 B, +0.46 at 7 B over 60 fresh seeds, 2 of 3 blocks significant)
     drop_breeding = True  # 4 B Idea A Dec 6 CONFIRMED: no breeding vector; freed bits buy h=3 headings + torus (+1.56 avg over 40 fresh seeds, 31 better / 4 worse / 5 tied)
     drop_breeding_3b = True  # 3 B Idea A Dec 6 CONFIRMED: no breeding vector; freed bits buy h=2 headings + torus (+1.35 avg over 40 fresh seeds, 27 better / 8 worse / 5 tied)
+    drop_breeding_5b = True  # 5 B Fix 1 Dec 7 TESTING: drop breeding, h=3 headings; relative-offset converts food to births badly (10.9 per 1000 eat-days)
+    stagger_salt = True  # 1-2 B: fan the population out on day 1 (Group 3 idea)
     ride_day_cost = 2.0  # km per day ridden
     ride_hysteresis_km = 10.0
     g4_max_bytes = 2  # use the 1-byte g4 rules up to this size
     g4_two = 2  # 2 B: 1 = fast search only, 2 = full 1-byte g4 rules
+    genome_mode = True  # 1-2 B: evolved route genome instead of hints
+    genome_mode_3b = True  # Dec 7: genome mode at 3 B; vector layout collapses on named maps (confirmed +4.15 / +4.29)
+    search_switch = 1 / 12  # _fast_search: probability of switching currents each day
     surface_escape = True  # 3-7 B: surface in the predator zone (target known)
     fast_explore = True  # 3-7 B, target unknown: surface in predator, fast search
     route_margin_km = 40.0  # how far outside the predator zone the detour goes
+    # Planner knobs (formerly inherited from the compact strategy).
+    wrap_routes = True  # consider routes that wrap around the ocean's edge
+    predator_extra_km = 0.0  # treat the predator zone as this much wider
+    predator_margin_km = 40.0
+    predator_penalty_days = 8.0
+    predator_penalty_km = 300.0
+    pass_day = (135.5, 305.0)  # drifting pass crosses centre: summer, winter
+    min_drift_km = 0.3
+    ride_tolerance_km = 50.0
+    explore_switch_chance = (1 / 12, 1 / 8, 1 / 4, 1 / 2)  # by depth, fast first
 
     def __init__(self, rng, memory_size: int) -> None:
-        super().__init__(rng)
-        single = (self.drop_breeding and memory_size == 4) or (
-            self.drop_breeding_3b and memory_size == 3
+        self.rng = rng
+        self._velocities: dict[int, tuple] = {}
+        self._drifts: dict[int, tuple[float, float]] = {}
+        self._near: dict[int, dict] = {}
+        self._pairs: dict[tuple, list] = {}
+        self._times: dict[tuple, dict] = {}
+        single = (
+            (self.drop_breeding and memory_size == 4)
+            or (self.drop_breeding_3b and memory_size == 3)
+            or (self.drop_breeding_5b and memory_size == 5)
         )
         layout = self.layout = make_layout(memory_size, single=single)
         self._planner = layout.h >= _PLANNER_HEADING_BITS and not layout.hints
@@ -312,6 +359,56 @@ class AdaptiveBrain(CompactBrain):
     def _signed(value: int, width: int) -> int:
         return value - (1 << width) if width and value >> (width - 1) else value
 
+    # ------------------------------------------------------------- genome mode
+    # 1-2 B evolved route genome (our own take on the evolutionary idea).
+    # Byte 0 holds two depths per route: feeding in bits 0-3, breeding in
+    # bits 4-7. Each day the jellyfish mixes its two route depths 50/50,
+    # which drifts it along the average of two currents. Founders draw a
+    # random genome; newborns mutate one slot with a small chance, so good
+    # routes spread through the population and bad ones die out. At 2 B,
+    # byte 1 counts days since the target was last seen; a route that fails
+    # for 120 days is replaced with a random one.
+    genome_mutation = 0.05  # per-slot mutation chance on birth
+    genome_patience = 120  # days without the target before a route is replaced
+    genome_fast_founders = True  # founders draw fast currents only, no DEEP
+
+    def _genome_depth(self, s: JellyfishSnapshot) -> Depth:
+        m = s.memory
+        founder = s.birth_year == 1 and s.birth_day_of_year == 1 and s.age_days == 0
+        newborn = s.age_days == 1 and not founder
+        if founder:
+            # Founders draw fast currents only: DEEP (5 km/day) is too slow
+            # for searching, so it is left out of the starting gene pool.
+            # Newborn mutation can still reintroduce it.
+            if self.genome_fast_founders:
+                m[0] = 0
+                for start in range(0, 8, 2):
+                    m[0] |= self.rng.randrange(3) << start
+            else:
+                m[0] = self.rng.getrandbits(8)
+        elif newborn:
+            for start in range(0, 8, 2):
+                if self.rng.random() < self.genome_mutation:
+                    m[0] ^= self.rng.randrange(1, 4) << start
+        to_breed = s.season in (Season.FALL, Season.WINTER) and (
+            s.reproduction_capacity > 0
+        )
+        arrived = s.in_breeding_zone if to_breed else s.in_feeding_zone
+        if len(m) > 1:
+            m[1] = 0 if arrived else min(255, m[1] + 1)
+            if m[1] >= self.genome_patience:
+                shift = 4 if to_breed else 0
+                m[0] &= ~(0x0F << shift) & 0xFF
+                m[0] |= self.rng.getrandbits(4) << shift
+                m[1] = 0
+        if s.in_predator_zone:
+            return Depth.SURFACE
+        if arrived:
+            return Depth.DEEP
+        route = m[0] >> (4 if to_breed else 0)
+        pick = route & 3 if self.rng.random() < 0.5 else (route >> 2) & 3
+        return _DEPTHS[pick]
+
     def _mutate(self, value: int, width: int) -> int:
         if not width or self.rng.random() >= self.gene_mutation_chance:
             return value
@@ -328,6 +425,10 @@ class AdaptiveBrain(CompactBrain):
 
     # -------------------------------------------------------------- decide
     def choose_depth(self, s: JellyfishSnapshot) -> Depth:
+        if self.genome_mode and (
+            self.layout.memory <= 2 or (self.genome_mode_3b and self.layout.memory == 3)
+        ):
+            return self._genome_depth(s)
         if self.layout.hints:
             return self._hint_depth(s)
         if self.g4_style and self.layout.memory <= self.g4_max_bytes:
@@ -342,7 +443,7 @@ class AdaptiveBrain(CompactBrain):
 
     def _fast_search(self, s: JellyfishSnapshot) -> Depth:
         """Search on fast currents only, switching now and then (never deep)."""
-        if s.depth == Depth.DEEP or self.rng.random() < 1 / 12:
+        if s.depth == Depth.DEEP or self.rng.random() < self.search_switch:
             return self.rng.choice(_DEPTHS[:3])
         return s.depth
 
@@ -371,8 +472,25 @@ class AdaptiveBrain(CompactBrain):
         if was_in and not in_target:
             timer = 1 if self.g4_breed_known else 3
         known = feed_known if zone == _FEEDING else breed_known
+        # Stagger salt (Group 3 idea): on day 1, each jellyfish draws a
+        # random sideways current and rides it for a few days, so the
+        # population fans out instead of all searching the same lanes.
+        # Byte 1 is free at 1-2 B: bits 0-1 = salt direction, bits 2-4 =
+        # days remaining. Cleared once the target is known.
+        salt_dir, salt_days = 0, 0
+        if self.stagger_salt and len(m) > 1:
+            salt_dir, salt_days = m[1] & 3, (m[1] >> 2) & 7
+            if not known and salt_days == 0 and s.age_days <= 1:
+                salt_dir = self.rng.randrange(4)
+                salt_days = self.rng.randrange(1, 8)
+            if known:
+                salt_days = 0
+            m[1] = salt_dir | salt_days << 2
         if s.in_predator_zone:
             choice = Depth.SURFACE
+        elif salt_days and not known:
+            choice = _DEPTHS[salt_dir]
+            m[1] = salt_dir | (salt_days - 1) << 2
         elif in_target:
             choice, timer = Depth.DEEP, 0
         elif timer and known:
@@ -491,7 +609,6 @@ class AdaptiveBrain(CompactBrain):
         age = s.age_days
         founder = s.birth_year == 1 and s.birth_day_of_year == 1
         newborn = age == 1 and not founder
-
         # 1. Account for yesterday's drift (a newborn has not moved yet).
         if age >= 2 or (age == 1 and founder):
             vx, vy = s.velocity
@@ -586,7 +703,6 @@ class AdaptiveBrain(CompactBrain):
                 store(_BREEDING, (0.0, 0.0))
             gene = self._mutate(gene, layout.gene)
             gene2 = self._mutate(gene2, layout.gene2)
-
         # 3. Zones.
         feed_flag = self._known_flag[_FEEDING]
         if not flags & feed_flag:
@@ -860,11 +976,142 @@ class AdaptiveBrain(CompactBrain):
                 best_depth, best_cost = _DEPTHS[index], cost
         return best_depth
 
+    # Tuned by offline evolution (evolve.py, Dec 2026): for each memory size,
+    # the best of 14 x 16 genomes on 6 training seeds, kept only where it beat the
+    # defaults on 30 unseen seeds and held up on 20 more (2-7 bytes; 8 bytes did
+    # not hold up). Other sizes keep the defaults.
+    # ------------------------------------------------------ planner helpers
+    def _safe_aim(self, target, predator):
+        """Shift the aim point away from the predator zone when they overlap."""
+        cx, cy = target[0] - predator[0], target[1] - predator[1]
+        cx = (cx + 500.0) % _WORLD - 500.0
+        cy = (cy + 500.0) % _WORLD - 500.0
+        separation = hypot(cx, cy)
+        wanted = _RADIUS + self.predator_extra_km + self.predator_margin_km
+        if separation >= wanted or separation < 1e-6:
+            return target
+        shift = min(150.0, wanted - separation) / separation
+        return target[0] + cx * shift, target[1] + cy * shift
 
-# Tuned by offline evolution (evolve.py, Dec 2026): for each memory size,
-# the best of 14 x 16 genomes on 6 training seeds, kept only where it beat the
-# defaults on 30 unseen seeds and held up on 20 more (2-7 bytes; 8 bytes did
-# not hold up). Other sizes keep the defaults.
+    def _drift(self, headings: int) -> tuple[float, float]:
+        """Slowest net drift any mix of the four currents can achieve.
+
+        It is (0, 0) when the currents can cancel out, which lets a jellyfish
+        hold its position. Otherwise it is the point closest to zero that a
+        mix of currents can reach.
+        """
+        drift = self._drifts.get(headings)
+        if drift is not None:
+            return drift
+        table = self._velocity_table(headings)
+        best = min(table, key=lambda v: hypot(*v))
+        for i in range(4):
+            for j in range(i + 1, 4):
+                (ax, ay), (bx, by) = table[i], table[j]
+                dx, dy = bx - ax, by - ay
+                length = dx * dx + dy * dy
+                if length < 1e-9:
+                    continue
+                t = min(1.0, max(0.0, -(ax * dx + ay * dy) / length))
+                point = (ax + t * dx, ay + t * dy)
+                if hypot(*point) < hypot(*best):
+                    best = point
+        for i in range(4):
+            for j in range(i + 1, 4):
+                for k in range(j + 1, 4):
+                    a, b, c = table[i], table[j], table[k]
+                    d1 = a[0] * b[1] - a[1] * b[0]
+                    d2 = b[0] * c[1] - b[1] * c[0]
+                    d3 = c[0] * a[1] - c[1] * a[0]
+                    if (d1 >= 0 and d2 >= 0 and d3 >= 0) or (
+                        d1 <= 0 and d2 <= 0 and d3 <= 0
+                    ):
+                        best = (0.0, 0.0)
+        if hypot(*best) < self.min_drift_km:
+            best = (0.0, 0.0)
+        self._drifts[headings] = best
+        return best
+
+    def _days_to_get_near(self, headings: int, x: float, y: float) -> float:
+        """Fewest days to get within `ride_tolerance_km` of a drifting point.
+
+        Getting exactly onto a drifting point is often impossible from one
+        side of it, so being close counts as arriving.
+        """
+        x = (x + 500.0) % _WORLD - 500.0
+        y = (y + 500.0) % _WORLD - 500.0
+        key = (int(x // _TIME_CELL_KM), int(y // _TIME_CELL_KM))
+        cache = self._near.get(headings)
+        if cache is None:
+            cache = self._near[headings] = {}
+        days = cache.get(key)
+        if days is None:
+            reach = self.ride_tolerance_km
+            days = self._travel_days(headings, x, y, True)
+            if hypot(x, y) <= reach:
+                days = 0.0
+            else:
+                for ox, oy in _RING:
+                    near = self._travel_days(
+                        headings, x + ox * reach, y + oy * reach, True
+                    )
+                    days = min(days, near)
+            cache[key] = days
+        return days
+
+    def _travel_days(self, headings: int, x: float, y: float, riding: bool) -> float:
+        """Fewest days of drifting needed to cover the vector (x, y).
+
+        Any trip can be made with at most two currents, so try every pair,
+        for the direct route and for routes that wrap around the ocean.
+        With `riding`, the destination itself moves at the slowest drift, so
+        the currents are measured relative to it.
+        """
+        x = (x + 500.0) % _WORLD - 500.0
+        y = (y + 500.0) % _WORLD - 500.0
+        key = (int(x // _TIME_CELL_KM), int(y // _TIME_CELL_KM))
+        cache_key = (headings, riding)
+        cache = self._times.get(cache_key)
+        if cache is None:
+            cache = self._times[cache_key] = {}
+        days = cache.get(key)
+        if days is not None:
+            return days
+
+        pairs = self._pairs.get(cache_key)
+        if pairs is None:
+            pairs = []
+            table = self._velocity_table(headings)
+            if riding:
+                wx, wy = self._drift(headings)
+                table = [(vx - wx, vy - wy) for vx, vy in table]
+            for i in range(4):
+                for j in range(i + 1, 4):
+                    (ax, ay), (bx, by) = table[i], table[j]
+                    det = ax * by - ay * bx
+                    if abs(det) > 1e-6:
+                        pairs.append((by / det, -bx / det, -ay / det, ax / det))
+            self._pairs[cache_key] = pairs
+
+        cx = (key[0] + 0.5) * _TIME_CELL_KM
+        cy = (key[1] + 0.5) * _TIME_CELL_KM
+        wraps = (0, -1, 1, -2, 2) if self.wrap_routes else (0,)
+        best = _UNREACHABLE_DAYS + hypot(cx, cy)
+        for wrap_x in wraps:
+            tx = cx + wrap_x * _WORLD
+            for wrap_y in wraps:
+                ty = cy + wrap_y * _WORLD
+                for p, q, r, t in pairs:
+                    a = p * tx + q * ty
+                    if a < 0:
+                        continue
+                    b = r * tx + t * ty
+                    if b >= 0 and a + b < best:
+                        best = a + b
+        cache[key] = best
+        return best
+
+
 EVOLVED = {
     2: {
         "predator_penalty_days": 8.0,

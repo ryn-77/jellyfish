@@ -28,6 +28,7 @@ from players.group8.navigation import (
     safe_anchor,
 )
 
+BREEDING_CENTER = (0.0, 0.0)
 FIRST_SUMMER_DAY = 91
 FIRST_WINTER_DAY = 271
 MIN_ZONE_SEPARATION = 2 * ZONE_RADIUS
@@ -61,6 +62,7 @@ class Player8(Player):
             # born where the parent stood, so there is no drift to add yet
             state.genes = genes.mutate(state.genes, self.layout.genes, self.rng)
         else:
+            # The sensed velocity is the drift from the previous turn.
             state.pos = (
                 wrap(state.pos[0] + s.velocity[0]),
                 wrap(state.pos[1] + s.velocity[1]),
@@ -102,7 +104,7 @@ class Player8(Player):
         was_pred = s.in_predator_zone if first_turn else state.was_pred
 
         # The breeding centre is the origin: correcting it shifts everything else.
-        origin = (0.0, 0.0)
+        origin = BREEDING_CENTER
         if s.in_breeding_zone or was_breed:
             moved = zones.refine(
                 origin, state.pos, velocity, s.in_breeding_zone, was_breed
@@ -155,7 +157,7 @@ class Player8(Player):
 
         velocities = self._velocities(s, state)
         traits = genes.decode(state.genes, self.layout.genes)
-        breed = (0.0, 0.0)
+        breed = BREEDING_CENTER
         capacity = s.reproduction_capacity
         to_breed = s.season in (Season.FALL, Season.WINTER) and capacity > 0
 
@@ -182,9 +184,10 @@ class Player8(Player):
         if to_breed:
             if s.in_breeding_zone:
                 return dwell(state.pos, breed, velocities, state.pred)
-            early = s.season == Season.FALL and s.in_feeding_zone and hover
-            if early:
+            can_wait = s.season == Season.FALL and s.in_feeding_zone and hover
+            if can_wait:
                 route = self._route(state, breed, velocities, traits)
+                # A past trip can reveal that the planner underestimates travel time.
                 needed = max(route.days, extras.trip_days(state.extra, True))
                 if needed < breed_by - s.day_of_year:
                     return dwell(state.pos, state.feed, velocities, state.pred)
@@ -202,8 +205,8 @@ class Player8(Player):
         if not state.feed_known:
             return self._seek_feeding(state, velocities, traits)
         route = self._route(state, state.feed, velocities, traits)
+        days_left = (FIRST_SUMMER_DAY - s.day_of_year) % DAYS_PER_YEAR
         if s.in_breeding_zone:
-            days_left = (FIRST_SUMMER_DAY - s.day_of_year) % DAYS_PER_YEAR
             needed = max(route.days, extras.trip_days(state.extra, False))
             if needed + traits.margin < days_left:
                 return dwell(state.pos, breed, velocities, state.pred)
@@ -214,9 +217,7 @@ class Player8(Player):
             state.feed,
             velocities,
             traits,
-            deadline=max(
-                0, (FIRST_SUMMER_DAY - s.day_of_year) % DAYS_PER_YEAR - traits.margin
-            ),
+            deadline=max(0, days_left - traits.margin),
         ).depth
 
     def _route(
@@ -243,10 +244,9 @@ class Player8(Player):
                 ),
                 center,
             ]
-        # When hovering is possible, favor an arrival on the return-facing side.
-        # Keep the original upstream strategy when currents force drift.
+        # If we can hover, an arrival facing the other zone may shorten the return trip.
         if speed <= 1e-6 and state.feed_known:
-            next_center = state.feed if center == (0.0, 0.0) else (0.0, 0.0)
+            next_center = state.feed if center == BREEDING_CENTER else BREEDING_CENTER
             rx, ry = delta(center, next_center)
             length = hypot(rx, ry) or 1.0
             return_side = (
@@ -277,7 +277,7 @@ class Player8(Player):
             return self._route(state, state.feed, velocities, traits).depth
         # Explore: the feeding zone is at least two radii from the breeding zone.
         here = hypot(*delta(state.pos, state.feed))
-        from_breed = hypot(*delta((0.0, 0.0), state.feed))
+        from_breed = hypot(*delta(BREEDING_CENTER, state.feed))
         stale = here < WAYPOINT_REACHED or from_breed < MIN_ZONE_SEPARATION
         mapped = state.extra is not None and state.extra.features.visited
         if mapped and (stale or extras.is_visited(state.extra, state.feed)):
@@ -288,7 +288,7 @@ class Player8(Player):
             while True:
                 waypoint = (self.rng.uniform(0, 1000), self.rng.uniform(0, 1000))
                 if (
-                    hypot(*delta((0.0, 0.0), waypoint)) >= MIN_ZONE_SEPARATION
+                    hypot(*delta(BREEDING_CENTER, waypoint)) >= MIN_ZONE_SEPARATION
                     and hypot(*delta(state.pos, waypoint)) >= 2 * WAYPOINT_REACHED
                 ):
                     break

@@ -18,7 +18,7 @@ from core.geometry import torus_delta
 Vector = tuple[float, float]
 Velocities = dict[int, Vector]  # depth value -> velocity
 
-PREDATOR_BUFFER = 20.0  # km added to the predator radius to cover estimate error
+PREDATOR_BUFFER = 15.0  # km added to the predator radius to cover estimate error
 DETOUR_RADIUS = ZONE_RADIUS + 70.0
 DETOUR_POINTS = 8
 WRAPS = (-OCEAN_SIZE, 0.0, OCEAN_SIZE)

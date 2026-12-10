@@ -25,6 +25,12 @@ Holding
     Alternating currents this way keeps the jellyfish within a few km of the
     point instead of drifting off at 5 km/day.
 
+Hovering
+    Holding needs a position estimate. Without one (4-5 bytes of memory),
+    `hover` picks the two currents whose drifts best cancel when one is
+    ridden for a day and the other for n days, and repeats that cycle by the
+    calendar.
+
 Searching
     A zone never seen is searched for with a lawnmower sweep: a lap on the
     surface current, then a side step on the most perpendicular current. The
@@ -39,6 +45,7 @@ own implementation.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from math import ceil, cos, floor, hypot, radians, sin, sqrt
 
 from core.constants import OCEAN_SIZE, ZONE_RADIUS
@@ -309,6 +316,43 @@ def hold(goal: Point, vels: list[Point]) -> Depth:
         if dist < best_dist:
             best_depth, best_dist = d, dist
     return best_depth
+
+
+# Longest run of days on the slower current of a hover cycle. The fastest
+# current is 8 times the slowest, so 8 slow days can cancel one fast day.
+_MAX_HOVER_RUN = 8
+
+
+def hover(day_index: int, vels: list[Point]) -> Depth:
+    """Depth that keeps us about where we are, with no position estimate.
+
+    Rides the cycle from `_hover_cycle`: its faster current on one day, then
+    its slower current on the rest. The phase comes from the calendar, so it
+    costs no memory. With no useful pair this is just the slowest current.
+    """
+    fast, slow, days = _hover_cycle(tuple(vels))
+    return fast if day_index % days == 0 else slow
+
+
+@lru_cache(maxsize=256)
+def _hover_cycle(vels: tuple[Point, ...]) -> tuple[Depth, Depth, int]:
+    """(fast, slow, cycle days): the two-current cycle with the least drift.
+
+    One day on `fast` and `days - 1` on `slow`. Cached: an ocean has only a
+    handful of distinct `vels`, and `hover` is called for every jellyfish in
+    a zone every day.
+    """
+    best = (Depth.DEEP, Depth.DEEP, 1)
+    best_drift = hypot(*vels[Depth.DEEP])
+    for n, fast in enumerate(DEPTHS):
+        fx, fy = vels[fast]
+        for slow in DEPTHS[n + 1 :]:
+            sx, sy = vels[slow]
+            for run in range(1, _MAX_HOVER_RUN + 1):
+                drift = hypot(fx + run * sx, fy + run * sy) / (run + 1)
+                if drift < best_drift - 1e-9:
+                    best, best_drift = (fast, slow, run + 1), drift
+    return best
 
 
 # Hold this far from the predator centre (its 200 km radius plus about one

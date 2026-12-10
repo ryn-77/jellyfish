@@ -146,6 +146,21 @@ def test_hold_drifts_slowest_when_it_cannot_stay():
     assert nav.hold((0.0, 0.0), NORTHISH) == Depth.DEEP
 
 
+def test_hover_stays_put_when_two_currents_cancel():
+    # Surface (north-east) and medium (south-west) oppose each other: one
+    # surface day undoes four medium days.
+    x, y, worst = 0.0, 0.0, 0.0
+    for day in range(180):
+        vx, vy = SPREAD[nav.hover(day, SPREAD)]
+        x, y = x + vx, y + vy
+        worst = max(worst, hypot(x, y))
+    assert worst < 45  # never more than about one surface day from the start
+
+
+def test_hover_rides_the_slowest_current_when_nothing_cancels():
+    assert {nav.hover(day, NORTHISH) for day in range(30)} == {Depth.DEEP}
+
+
 def test_sweep_alternates_lap_and_side_step():
     depths = [nav.sweep(t, SPREAD) for t in range(200)]
     assert depths[0] == Depth.SURFACE

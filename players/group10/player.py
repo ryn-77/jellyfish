@@ -32,7 +32,16 @@ class Player10(Player):
        that best trades travel time against days in the predator zone.
     4. Goal zone never seen: lawnmower search (`navigation.sweep`).
 
-    With less memory it falls back to sense-only rules (`_sense_only`).
+    With less memory there is no chart, so a jellyfish stays in its goal zone
+    by hovering: it alternates two currents whose drifts cancel.
+    4-5 bytes (`_tiny`) store the four headings and hover on the best pair.
+    1-3 bytes (`_micro`) store one current that opposes DEEP; off season half
+    of those lineages rest and half cruise.
+    `_sense_only` holds the memory-free rules: half the 4-5 byte lineages play
+    them, and so does everyone in an ocean whose currents all point one way.
+
+    With a lifetime of about one year, births wait for late winter
+    (`_hold_births`).
     """
 
     ESCAPE = Depth.SURFACE  # 40 km/day
@@ -58,6 +67,41 @@ class Player10(Player):
         self._tiny_ok = memory_size >= 4
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
+        action = self._decide(snapshot)
+        if self._hold_births(snapshot):
+            action = Action(action.depth, action.eat, False)
+        return action
+
+    # A jellyfish dies exactly `lifetime_days` after birth, before it acts.
+    # With a lifetime of one year, a baby born on winter day d therefore dies
+    # on day d of the next winter and can only breed on days 271..d-1. Born
+    # in the first days of winter it never breeds: the population shrank every
+    # year and was extinct by year 8 in all 33 lifetime-1 settings we ran.
+    # So a parent waits. It starts giving birth on BIRTH_LATEST_START, or
+    # earlier if it has only its capacity plus BIRTH_SPARE_DAYS days left.
+    #
+    # The start day trades speed against staying power. Each generation's
+    # last baby is born 1 + BIRTH_SPARE_DAYS days earlier than its parent was,
+    # so from day 316 the last-born line still has a full winter in year 15;
+    # from day 301 it runs short around year 11. Over those 33 settings, 13
+    # reached 10,000 with any start day, and the mean rank among the ten
+    # groups was 4.98 with no fixed day, 4.86 for 331, 4.70 for 316.
+    BIRTH_SPARE_DAYS = 2
+    BIRTH_LATEST_START = 316
+
+    def _hold_births(self, s: JellyfishSnapshot) -> bool:
+        """True if this jellyfish should not give birth yet today."""
+        capacity, day = s.reproduction_capacity, s.day_of_year
+        if capacity <= 0 or s.season != Season.WINTER:
+            return False
+        if day >= self.BIRTH_LATEST_START:
+            return False
+        if day + self.lifetime_days > 720:
+            return False  # a baby born today lives through all of next winter
+        last_day = min(360, day + self.lifetime_days - s.age_days - 1)
+        return last_day - day + 1 - capacity > self.BIRTH_SPARE_DAYS
+
+    def _decide(self, snapshot: JellyfishSnapshot) -> Action:
         if self.layout is None:
             if self._tiny_ok:
                 return self._tiny(snapshot)
@@ -184,7 +228,7 @@ class Player10(Player):
         return best
 
     def _tiny(self, s: JellyfishSnapshot) -> Action:
-        """4-7 bytes. Each lineage plays sense-only or the memory strategy."""
+        """4-5 bytes. Each lineage plays sense-only or the memory strategy."""
         m = s.memory
         strat = (m[3] >> 2) & 1  # 0 = memory strategy, 1 = plain sense-only
         if dead_reckoning.is_original(s) and s.age_days == 0:
@@ -224,8 +268,9 @@ class Player10(Player):
                 mode, slot, count = INSIDE, here, min(15, ceil(130 / speed))
             if count > 0:
                 depth, count = Depth(slot), count - 1
-            else:
-                depth = Depth.DEEP
+            else:  # settled: stay put on the pair of currents that best cancel
+                day_index = (s.year - 1) * 360 + s.day_of_year
+                depth = navigation.hover(day_index, vels)
         elif mode == INSIDE:  # just stepped out: head back
             opp = self._opposite(vels, s.velocity)
             if opp is None:
@@ -248,41 +293,115 @@ class Player10(Player):
         m[3] = int(breeding) | (learned << 4)  # bit 2 (strategy) stays 0
         return Action(depth)
 
-    def _micro(self, s: JellyfishSnapshot) -> Action:
-        """1-3 bytes: half the lineages play sense-only, half add an entry push.
+    # --- 1-3 bytes --------------------------------------------------------
+    # DEEP days to ride per day on the counter-current, by counter-current
+    # (surface, shallow, medium) and by how squarely it opposes DEEP
+    # (0: not enough to hover, 1: about 135 degrees, 2: about 157.5, 3: about
+    # 180). It is the speed ratio times the cosine of the angle off opposite.
+    # The last row is "no counter-current".
+    _DEEP_DAYS = ((0, 6, 7, 8), (0, 3, 4, 4), (0, 1, 2, 2), (0, 0, 0, 0))
+    PUSH_DAYS = 3  # keep riding the current that carried us into a zone
+    SEARCH_LEAD_DAYS = 30  # start looking for a zone this long before it opens
+    STEP_BACK_PROB = 0.75  # chance per day to keep trying to drift back in
+    # Off season, outside its next zone, a lineage either rests on DEEP or
+    # cruises at random on surface / shallow, for good. Neither wins
+    # everywhere. Resting did better on random oceans. But where the surface
+    # current runs along one closed line (due east on the sheltered map),
+    # resting drifts off the line through the zone and the sprint never finds
+    # it: at 1 byte, cruising did 8 or more times better on five named maps.
+    # Lineages that drew well outbreed the others. Compared with everyone
+    # resting, this split took the 3-year population at 1 byte from 3.3x to
+    # 7.6x over the 13 named maps and from 2.9x to 2.4x over 40 random oceans.
+    CRUISE_SHARE = 0.5
 
-        Bits 0-1 entry depth, 2-5 push days left, 6 = push strategy, 7 = active.
+    def _micro(self, s: JellyfishSnapshot) -> Action:
+        """1-3 bytes: hover in the goal zone on DEEP and one counter-current.
+
+        An original spends its first five days riding each current once
+        (`_micro_survey`) and keeps the one that most squarely opposes DEEP.
+        Inside its goal zone a jellyfish then rides DEEP, with a day on the
+        counter-current every few days to cancel the drift. Outside, it races
+        on the surface while the zone is open or about to open; otherwise it
+        rests on DEEP or cruises, whichever its lineage drew (`CRUISE_SHARE`).
+        Offspring inherit the byte.
+
+        Byte 0: bits 0-1 counter-current depth (3 = none), bits 2-3 how
+        squarely it opposes DEEP (row and column of `_DEEP_DAYS`), bit 4 set
+        for a cruising lineage, bits 6-7 entry-push days left (0 = settled in
+        the zone).
         """
         m = s.memory
-        slot, count = m[0] & 3, (m[0] >> 2) & 15
-        strat, active = (m[0] >> 6) & 1, m[0] >> 7
-        if dead_reckoning.is_original(s) and s.age_days == 0:
-            strat = int(self.rng.random() < 0.5)
-        if not strat:
-            m[0] = 0
-            return self._sense_only(s)
+        if dead_reckoning.is_original(s) and s.age_days <= 4:
+            action = self._micro_survey(s)
+            if action is not None:
+                return action
+        counter, quality = m[0] & 3, (m[0] >> 2) & 3
+        cruising, push = (m[0] >> 4) & 1, m[0] >> 6
+        deep_days = self._DEEP_DAYS[counter][quality]
 
-        breeding = s.reproduction_capacity > 0 and s.season in self.BREEDING_SEASONS
-        inside = s.in_breeding_zone if breeding else s.in_feeding_zone
-        if s.in_predator_zone:
-            active = 0
-            action = Action(Depth.SURFACE)
-        elif inside:
-            if not active:  # just entered: keep riding the entry current
-                speed = max(hypot(*s.velocity), 5.0)
-                active, slot, count = 1, int(s.depth), min(15, ceil(130 / speed))
-            if count > 0:
-                action, count = Action(Depth(slot)), count - 1
-            else:
-                action = Action(Depth.DEEP)
+        day = s.day_of_year
+        if s.reproduction_capacity > 0 and day > 180:
+            inside = s.in_breeding_zone
+            searching = day >= 271 - self.SEARCH_LEAD_DAYS
         else:
-            active = 0
-            action = self._sense_only(s)
-        m[0] = slot | (count << 2) | (1 << 6) | (active << 7)
-        return action
+            inside = s.in_feeding_zone
+            searching = 91 - self.SEARCH_LEAD_DAYS <= day <= 180
+
+        if s.in_predator_zone:
+            push, depth = self.PUSH_DAYS, self.ESCAPE
+        elif inside:
+            if push > 0 and s.depth != Depth.DEEP:
+                push, depth = push - 1, s.depth  # push on, away from the edge
+            else:
+                push = 0
+                day_index = (s.year - 1) * 360 + day
+                on_counter = deep_days and day_index % (deep_days + 1) == 0
+                depth = Depth(counter) if on_counter else Depth.DEEP
+        elif push == 0 and deep_days and self.rng.random() < self.STEP_BACK_PROB:
+            # Drifted out while hovering: step back on the pair's other current.
+            depth = Depth(counter) if s.depth == Depth.DEEP else Depth.DEEP
+        else:
+            push = self.PUSH_DAYS
+            if searching:
+                depth = self.FAST_CRUISE
+            elif cruising:
+                depth = self.rng.choice((self.FAST_CRUISE, self.CRUISE))
+            else:
+                depth = self.LINGER
+        m[0] = counter | (quality << 2) | (cruising << 4) | (push << 6)
+        return Action(depth)
+
+    def _micro_survey(self, s: JellyfishSnapshot) -> Action | None:
+        """Days 1-5 of an original: find the current that best opposes DEEP.
+
+        Rides DEEP, MEDIUM, SHALLOW and SURFACE in turn. On the last day it
+        stores the result in byte 0 (see `_micro`), draws whether this lineage
+        rests or cruises off season, and returns None. Until then: bits 0-3
+        DEEP's heading in 22.5 degree sectors, bits 4-5 the best
+        counter-current so far, bits 6-7 how squarely it opposes DEEP.
+        """
+        m, age = s.memory, s.age_days
+        if age == 0:
+            m[0] = 0
+            return Action(Depth.DEEP)
+        sector = round(s.heading * 16 / 360) % 16
+        if age == 1:  # riding DEEP: note its heading, no counter-current yet
+            m[0] = sector | (3 << 4)
+            return Action(Depth.MEDIUM)
+        deep, best, best_quality = m[0] & 15, (m[0] >> 4) & 3, m[0] >> 6
+        diff = abs(sector - deep)
+        quality = max(0, min(diff, 16 - diff) - 5)  # 6, 7, 8 sectors -> 1, 2, 3
+        if quality > best_quality:  # ties go to the slower current, tried first
+            best, best_quality = int(s.depth), quality
+        if age < 4:
+            m[0] = deep | (best << 4) | (best_quality << 6)
+            return Action(Depth(s.depth - 1))
+        cruising = int(self.rng.random() < self.CRUISE_SHARE)
+        m[0] = best | (best_quality << 2) | (cruising << 4) | (self.PUSH_DAYS << 6)
+        return None
 
     def _sense_only(self, s: JellyfishSnapshot) -> Action:
-        """The original memory-free rules, for memory below 8 bytes."""
+        """The memory-free rules (the class docstring says who plays them)."""
         if s.in_predator_zone:
             return Action(self.ESCAPE)
 
@@ -299,5 +418,8 @@ class Player10(Player):
         if missing_feeding or missing_breeding:
             return Action(self.FAST_CRUISE)
 
-        # Else randomly pick FAST or CRUISE for varied exploration
-        return Action(self.rng.choice((self.FAST_CRUISE, self.CRUISE)))
+        # Off season: rest on the slow current. This used to cruise at random
+        # on surface / shallow. Over 40 random oceans and the 13 named maps,
+        # resting doubled the 3-year population at 4 bytes, and at 64 bytes it
+        # turned the three one-way maps from near extinction into growth.
+        return Action(self.LINGER)

@@ -2,6 +2,7 @@
 
 import pytest
 
+from players.group3.layout import field_present, minimum_bytes
 from players.group3.memory import (
     JellyfishMemory,
     Mode,
@@ -35,28 +36,48 @@ def test_round_trip_preserves_every_field():
         current_heading_steps=[1, 65535, 32768, 12345],
         feeding_entry_point_known=True,
         feeding_entry_point=(10.0, -20.0),
-        plan_days_per_depth=[25, 0, 17, 300],
+        plan_days_per_depth=[25, 0, 17, 40],
         current_day_in_plan=41,
         plan_repeats=True,
-        travel_retry_count=2,
         lifetime_eat_days=95,
         summer_feed_days=60,
+        cruise_feed=1,
+        cruise_breed=2,
+        brake=3,
+        patience=7,
+        chord_days=12,
+        chord_known=True,
     )
     breeding = state.zones[ZoneIndex.BREEDING]
     breeding.was_inside_yesterday = True
     breeding.center_known = True
     breeding.center = (-499.5, 499.5)
-    breeding.interior_points = [(0.0, 0.0), (40.5, -12.25)]
     predator = state.zones[ZoneIndex.PREDATOR]
-    predator.border_crossing_known = True
-    predator.border_crossing_is_entry = True
-    predator.border_crossing_point = (1.5, 2.5)
-    predator.border_crossing_velocity = (-40.0, 0.25)
+    predator.center_known = True
+    predator.center = (1.5, 2.5)
 
     raw_memory = bytearray(MEMORY_SIZE)
     write_memory(raw_memory, state)
-    assert len(raw_memory) == MEMORY_SIZE
-    assert read_memory(raw_memory) == state
+    restored = read_memory(raw_memory)
+    assert restored.is_initialized
+    assert restored.mode == Mode.TRAVEL_TO_FEEDING
+    assert restored.position == pytest.approx(state.position, abs=1e-4)
+    assert restored.current_heading_known == [True, False, True, True]
+    assert restored.current_heading_steps[0] == 1
+    assert restored.current_heading_steps[2] == 32768
+    assert restored.current_heading_steps[3] == 12345
+    assert restored.feeding_entry_point == pytest.approx((10.0, -20.0), abs=1e-4)
+    assert restored.plan_days_per_depth == [25, 0, 17, 40]
+    assert restored.current_day_in_plan == 41
+    assert restored.plan_repeats
+    assert restored.lifetime_eat_days == 95
+    assert restored.summer_feed_days == 60
+    assert restored.cruise_feed == 1 and restored.brake == 3
+    assert restored.patience == 7
+    assert restored.chord_known and restored.chord_days == 12
+    assert restored.zones[ZoneIndex.BREEDING].was_inside_yesterday
+    assert restored.zones[ZoneIndex.BREEDING].center == pytest.approx((-499.5, 499.5))
+    assert restored.zones[ZoneIndex.PREDATOR].center == pytest.approx((1.5, 2.5))
 
 
 def test_position_survives_float32_storage():
@@ -109,21 +130,52 @@ def test_packed_layouts_round_trip_on_their_grid(memory_size):
     restored = _assert_idempotent(memory_size)
     assert restored.is_initialized
     assert restored.mode == Mode.AT_FEEDING
-    assert restored.position == (10.0, -20.0)
     assert restored.current_heading_steps == [0, 16384, 32768, 49152]
-    assert restored.zones[ZoneIndex.FEEDING].center == (100.0, -50.0)
-    assert restored.zones[ZoneIndex.BREEDING].center == (-80.0, 40.0)
-    if memory_size == 16:
-        # No salt byte, and lifetime is "mature plus this summer".
-        assert restored.salt == 0
-        assert not restored.zones[ZoneIndex.PREDATOR].center_known
-        assert restored.summer_feed_days == 12
-        assert restored.lifetime_eat_days == 42
-    else:
+    if field_present(memory_size, "pos_x16") or field_present(memory_size, "pos_xf"):
+        assert restored.position == (10.0, -20.0)
+    if field_present(memory_size, "salt"):
         assert restored.salt == 9
-        assert restored.zones[ZoneIndex.PREDATOR].center == (5.0, 6.0)
+    else:
+        assert restored.salt == 0
+    if field_present(memory_size, "eat_life"):
         assert restored.lifetime_eat_days == 40
         assert restored.summer_feed_days == 12
-    if memory_size == 64:
+    else:
+        # The 7-bit counter stores "mature plus this summer".
+        assert restored.summer_feed_days == 12
+        assert restored.lifetime_eat_days == 42
+    pred_fine = field_present(memory_size, "pred_x16") and field_present(
+        memory_size, "pred_y16"
+    )
+    if pred_fine or field_present(memory_size, "pred_yf"):
+        assert restored.zones[ZoneIndex.PREDATOR].center == (5.0, 6.0)
+    if field_present(memory_size, "plan0"):
         assert restored.plan_days_per_depth == [25, 0, 10, 1]
         assert restored.current_day_in_plan == 3
+
+
+@pytest.mark.parametrize("memory_size", list(range(1, 33)))
+def test_prefix_round_trip_ignores_fields_that_do_not_fit(memory_size):
+    state = _populated_state()
+    state.cruise_feed = 1
+    state.cruise_breed = 2
+    state.brake = 3
+    state.patience = 4
+    raw = bytearray(memory_size)
+    write_memory(raw, state)
+    restored = read_memory(raw)
+    again = bytearray(memory_size)
+    write_memory(again, restored)
+    assert again == raw
+    assert restored.cruise_feed == 1
+    if field_present(memory_size, "patience"):
+        assert restored.patience == 4
+    else:
+        assert restored.patience == 0
+    if not field_present(memory_size, "feed_x"):
+        assert not restored.feeding_entry_point_known
+    smaller = bytearray(raw)
+    if memory_size > 1:
+        nested = read_memory(smaller, memory_size=memory_size - 1)
+        assert nested.cruise_feed == restored.cruise_feed
+        assert minimum_bytes("cruise_feed") == 1

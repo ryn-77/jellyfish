@@ -136,6 +136,16 @@ class Strat8B(Player):
             cross = best_cross_depth(vectors)
             return ACTIONS[cross if self.rng.random() < 0.65 else 0]
 
+        return self._waypoint_action(snapshot, vectors, breeding)
+
+    def _waypoint_action(
+        self,
+        snapshot: JellyfishSnapshot,
+        vectors: tuple[tuple[float, float], ...],
+        breeding: bool,
+    ) -> Action:
+        memory = snapshot.memory
+        x, y = memory[4], memory[5]
         target_x, target_y = (0, 0) if breeding else (memory[6], memory[7])
         inside = snapshot.in_breeding_zone if breeding else snapshot.in_feeding_zone
         choice = route_lp(

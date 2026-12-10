@@ -2,10 +2,10 @@
 
 from math import cos, radians
 
+from core.constants import CURRENT_SPEEDS as _SPEEDS
 from core.depth import Depth
 
 _DEPTHS = tuple(Depth)
-_SPEEDS = tuple(depth.speed for depth in _DEPTHS)
 # Check adjacent fast and adjacent slow layers first, then the other four.
 _PAIRS = tuple(
     (_DEPTHS[a], _DEPTHS[b])

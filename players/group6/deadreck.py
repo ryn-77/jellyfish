@@ -1,4 +1,12 @@
-"""Dead-reckoning navigation for 8+ bytes (Group 6, Dec 6, 2026).
+"""Large-memory strategy for Player 6 (8 bytes and up): dead reckoning.
+
+Tiers by memory size, in order:
+    8-15 bytes   position, headings, feeding and predator centres
+    16-31 bytes  plus feeding entry point (chord-pair centre)
+    32-63 bytes  plus predator entry point, strong anchor, heavy route pricing
+    64+ bytes    plus Bayesian elimination grids for both zone centres
+
+Dead-reckoning navigation (Group 6, Dec 6, 2026).
 
 The idea, built from first principles after studying why Group 8 beats us
 at 8-10 B: at 8+ bytes there is room to track our own position, and that is
@@ -50,10 +58,15 @@ class DRLayout:
     head: int  # bits per current heading
     feed: int  # bits per feeding-centre coordinate
     pred: int  # bits per predator-centre coordinate
+    entry: int = 0  # bits per feeding-entry-point coordinate (0 = not stored)
+    snake: int = 0  # reserved bits, kept for layout stability (unused)
+    pred_entry: int = 0  # bits per predator-entry coordinate (32+ B)
+    feed_grid: int = 0  # side of feeding-centre posterior grid (64+ B)
+    pred_grid: int = 0  # side of predator-centre posterior grid (64+ B)
 
     @property
     def bits(self) -> int:
-        return (
+        total = (
             2 * self.pos
             + 4 * self.head
             + 2 * self.feed
@@ -62,11 +75,39 @@ class DRLayout:
             + 2 * self.pred
             + 1  # pred_known
         )
+        if self.entry:
+            total += 2 * self.entry + 1  # entry point + entry_known
+        if self.snake:
+            total += self.snake
+        if self.pred_entry:
+            total += 2 * self.pred_entry + 1
+        total += self.feed_grid * self.feed_grid
+        total += self.pred_grid * self.pred_grid
+        return total
 
 
 # (minimum bytes, layout), largest first.
 _TIERS = (
-    (16, DRLayout(pos=13, head=7, feed=9, pred=8)),
+    # 32+ B: same brain as 16 B plus a predator entry point, so the
+    # predator centre gets the same chord-pair pin as the feeding centre.
+    # Search-side memory (visited map, frontier, sector) was tested Dec 8
+    # and did not confirm on fresh seeds, so it is not stored.
+    (
+        64,
+        DRLayout(
+            pos=13,
+            head=7,
+            feed=9,
+            pred=8,
+            entry=13,
+            snake=6,
+            pred_entry=13,
+            feed_grid=16,
+            pred_grid=8,
+        ),
+    ),
+    (32, DRLayout(pos=13, head=7, feed=9, pred=8, entry=13, snake=6, pred_entry=13)),
+    (16, DRLayout(pos=13, head=7, feed=9, pred=8, entry=13, snake=6)),
     (12, DRLayout(pos=11, head=6, feed=8, pred=7)),
     (10, DRLayout(pos=10, head=6, feed=7, pred=6)),
     (8, DRLayout(pos=8, head=5, feed=6, pred=4)),
@@ -91,6 +132,13 @@ class DRState:
     was_feed: bool = False
     was_breed: bool = False
     was_pred: bool = False
+    entry: tuple[float, float] = (0.0, 0.0)  # feeding-zone entry boundary point
+    entry_known: bool = False
+    snake: int = 0  # reserved, unused
+    pred_entry: tuple[float, float] = (0.0, 0.0)  # predator entry point
+    pred_entry_known: bool = False
+    feed_elim: int = 0  # eliminated feeding-centre cells (64+ B)
+    pred_elim: int = 0  # eliminated predator-centre cells (64+ B)
 
 
 class _Bits:
@@ -147,6 +195,18 @@ def _load(memory: bytearray, layout: DRLayout) -> DRState:
         pred = point(layout.pred)
         if bits.read(1):
             state.pred = pred
+    if layout.entry:
+        state.entry = point(layout.entry)
+        state.entry_known = bool(bits.read(1))
+    if layout.snake:
+        state.snake = bits.read(layout.snake)
+    if layout.pred_entry:
+        state.pred_entry = point(layout.pred_entry)
+        state.pred_entry_known = bool(bits.read(1))
+    if layout.feed_grid:
+        state.feed_elim = bits.read(layout.feed_grid * layout.feed_grid)
+    if layout.pred_grid:
+        state.pred_elim = bits.read(layout.pred_grid * layout.pred_grid)
     return state
 
 
@@ -172,6 +232,18 @@ def _save(
     if layout.pred:
         point(state.pred or (0.0, 0.0), layout.pred)
         bits.write(1, state.pred is not None)
+    if layout.entry:
+        point(state.entry, layout.entry)
+        bits.write(1, state.entry_known)
+    if layout.snake:
+        bits.write(layout.snake, state.snake)
+    if layout.pred_entry:
+        point(state.pred_entry, layout.pred_entry)
+        bits.write(1, state.pred_entry_known)
+    if layout.feed_grid:
+        bits.write(layout.feed_grid * layout.feed_grid, state.feed_elim)
+    if layout.pred_grid:
+        bits.write(layout.pred_grid * layout.pred_grid, state.pred_elim)
     size = (layout.bits + 7) // 8
     memory[:size] = bits.value.to_bytes(size, "little")
 
@@ -245,6 +317,44 @@ def _first_estimate(
         wrap(pos[0] + velocity[0] / length * lead),
         wrap(pos[1] + velocity[1] / length * lead),
     )
+
+
+def _chord_centre(
+    entry: tuple[float, float],
+    exit_pt: tuple[float, float],
+    velocity: tuple[float, float],
+    fallback: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """Centre from an entry/exit point pair (Group 3 chord-pair idea).
+
+    The chord between the two boundary points, plus the zone radius, gives
+    two candidate centres, one on each side of the chord. The centre is
+    behind the exit direction, so pick the candidate on that side; if a
+    previous estimate exists, prefer the candidate closer to it. Near-tangent
+    pairs (chord under 60 km) are discarded: the geometry is too fragile.
+    """
+    dx, dy = torus_delta(exit_pt[0], entry[0]), torus_delta(exit_pt[1], entry[1])
+    chord = hypot(dx, dy)
+    if chord < 60.0 or chord > 2 * ZONE_RADIUS:
+        return None
+    mx, my = wrap(entry[0] + dx / 2.0), wrap(entry[1] + dy / 2.0)
+    half = chord / 2.0
+    dist = sqrt(max(0.0, ZONE_RADIUS * ZONE_RADIUS - half * half))
+    nx, ny = -dy / chord, dx / chord
+    c1 = (wrap(mx + nx * dist), wrap(my + ny * dist))
+    c2 = (wrap(mx - nx * dist), wrap(my - ny * dist))
+    if fallback is not None:
+        d1 = hypot(*_delta(c1, fallback))
+        d2 = hypot(*_delta(c2, fallback))
+        return c1 if d1 <= d2 else c2
+    # No previous estimate: the centre is behind the exit direction.
+    vlen = hypot(*velocity)
+    if vlen < 1e-9:
+        return c1
+    dot1 = (torus_delta(c1[0], mx)) * velocity[0] + (torus_delta(c1[1], my)) * velocity[
+        1
+    ]
+    return c1 if dot1 < 0 else c2
 
 
 # ---------------------------------------------------------------------------
@@ -449,17 +559,29 @@ def _min_drift(velocities: dict[int, tuple[float, float]]) -> tuple[float, float
 
 
 def _safe_anchor(
-    centre: tuple[float, float], pred: tuple[float, float] | None
+    centre: tuple[float, float],
+    pred: tuple[float, float] | None,
+    strong: bool = False,
 ) -> tuple[float, float]:
-    """Where to wait inside a zone: its centre, shifted away from predators."""
+    """Where to wait inside a zone: its centre, shifted away from predators.
+
+    Strong mode (32+ B, exact predator centre from chord-pair) shifts the
+    anchor away even when the zones do not overlap, keeping more margin
+    from the predator edge while dwelling.
+    """
     if pred is None:
         return centre
     dx, dy = _delta(pred, centre)
     distance = hypot(dx, dy)
-    shift = (ZONE_RADIUS * 2 - distance) / 2
-    if shift <= 0 or distance < 1e-6:
+    if distance < 1e-6:
         return centre
-    shift = min(shift, 0.6 * ZONE_RADIUS)
+    if strong and distance < 3 * ZONE_RADIUS:
+        shift = min(0.5 * ZONE_RADIUS, (3 * ZONE_RADIUS - distance) / 4)
+    else:
+        shift = (ZONE_RADIUS * 2 - distance) / 2
+        if shift <= 0:
+            return centre
+        shift = min(shift, 0.6 * ZONE_RADIUS)
     return centre[0] + dx / distance * shift, centre[1] + dy / distance * shift
 
 
@@ -468,9 +590,10 @@ def _dwell(
     centre: tuple[float, float],
     velocities: dict[int, tuple[float, float]],
     pred: tuple[float, float] | None = None,
+    strong_anchor: bool = False,
 ) -> int:
     """Depth that keeps the jellyfish in the zone for as long as possible."""
-    anchor = _safe_anchor(centre, pred)
+    anchor = _safe_anchor(centre, pred, strong=strong_anchor)
     drift = _min_drift(velocities)
     speed = hypot(*drift)
 
@@ -535,10 +658,17 @@ class DeadReckoningBrain:
     predator_weight = 8.0  # cost of one predator day, in travel days
     route_margin = 5.0  # spare days demanded before a seasonal deadline
     aim_fraction = 0.5  # aim this far into the zone (fraction of radius)
+    invalidate_estimate = True  # discard a centre a new reading contradicts
+    chord_pair = True  # centre from an entry/exit point pair (16+ B only)
 
     def __init__(self, rng: random.Random, memory_size: int) -> None:
         self.rng = rng
         self.layout = layout_for(memory_size)
+        # 32+ B: exact predator centre (chord-pair) supports stronger
+        # predator avoidance in dwell anchor and route pricing.
+        self.strong_anchor = bool(self.layout.pred_entry)
+        if self.layout.pred_entry:
+            self.predator_weight = 20.0
 
     def choose_depth(self, s: JellyfishSnapshot) -> Depth:
         layout = self.layout
@@ -555,6 +685,7 @@ class DeadReckoningBrain:
 
         self._learn_heading(s, state)
         self._observe_zones(s, state, first_turn=founder or newborn)
+        self._update_grids(s, state)
         depth = self._choose(s, state)
 
         state.was_feed = s.in_feeding_zone
@@ -588,11 +719,53 @@ class DeadReckoningBrain:
             state.feed = _shift(state.feed, -shift[0], -shift[1])
             if state.pred is not None:
                 state.pred = _shift(state.pred, -shift[0], -shift[1])
+            if state.entry_known:
+                state.entry = _shift(state.entry, -shift[0], -shift[1])
+            if state.pred_entry_known:
+                state.pred_entry = _shift(state.pred_entry, -shift[0], -shift[1])
+
+        # Chord-pair centres (Group 3 idea, 16+ B only): record the entry
+        # boundary point when crossing into the feeding zone; on exit, the
+        # entry/exit chord pins the centre far better than one crossing.
+        if self.layout.entry and self.chord_pair:
+            if crossed_into_feed:
+                state.entry = (
+                    wrap(state.pos[0] - velocity[0] / 2.0),
+                    wrap(state.pos[1] - velocity[1] / 2.0),
+                )
+                state.entry_known = True
+            elif was_feed and not s.in_feeding_zone and state.entry_known:
+                exit_pt = (
+                    wrap(state.pos[0] - velocity[0] / 2.0),
+                    wrap(state.pos[1] - velocity[1] / 2.0),
+                )
+                centre = _chord_centre(
+                    state.entry,
+                    exit_pt,
+                    velocity,
+                    state.feed if state.feed_known else None,
+                )
+                if centre is not None:
+                    state.feed = centre
+                    state.feed_known = True
+                state.entry_known = False
 
         if state.feed_known:
-            state.feed = _refine_centre(
-                state.feed, state.pos, velocity, s.in_feeding_zone, was_feed
-            )
+            # Invalidation (Group 5 idea): if our position says we are well
+            # inside the estimated feeding zone but we are actually outside
+            # it, the centre is wrong. Forget it and search again.
+            dist = hypot(state.pos[0] - state.feed[0], state.pos[1] - state.feed[1])
+            if (
+                self.invalidate_estimate
+                and not s.in_feeding_zone
+                and dist < 0.5 * ZONE_RADIUS
+            ):
+                state.feed = (0.0, 0.0)
+                state.feed_known = False
+            else:
+                state.feed = _refine_centre(
+                    state.feed, state.pos, velocity, s.in_feeding_zone, was_feed
+                )
         elif s.in_feeding_zone:
             state.feed = _first_estimate(state.pos, velocity, crossed_into_feed)
             state.feed_known = True
@@ -604,6 +777,26 @@ class DeadReckoningBrain:
                 )
             elif s.in_predator_zone:
                 state.pred = _first_estimate(state.pos, velocity, not was_pred)
+
+        # Predator chord-pair (32+ B): same entry/exit pin as feeding, so
+        # the predator centre is exact enough for the strong anchor and
+        # heavier route pricing.
+        if self.layout.pred_entry and self.chord_pair:
+            if s.in_predator_zone and not was_pred:
+                state.pred_entry = (
+                    wrap(state.pos[0] - velocity[0] / 2.0),
+                    wrap(state.pos[1] - velocity[1] / 2.0),
+                )
+                state.pred_entry_known = True
+            elif was_pred and not s.in_predator_zone and state.pred_entry_known:
+                exit_pt = (
+                    wrap(state.pos[0] - velocity[0] / 2.0),
+                    wrap(state.pos[1] - velocity[1] / 2.0),
+                )
+                centre = _chord_centre(state.pred_entry, exit_pt, velocity, state.pred)
+                if centre is not None:
+                    state.pred = centre
+                state.pred_entry_known = False
 
     def _velocities(
         self, s: JellyfishSnapshot, state: DRState
@@ -650,6 +843,73 @@ class DeadReckoningBrain:
         )
         return route or _greedy(state.pos, centre, velocities)
 
+    def _update_grids(self, s: JellyfishSnapshot, state: DRState) -> None:
+        """Bayesian elimination grids for zone centres (64+ B).
+
+        A cell is eliminated when its centre contradicts today's sensor:
+        inside the zone, the centre cannot be more than a radius away;
+        outside, it cannot be less than a radius away. Margins keep
+        position error from eliminating the true cell. Newborns inherit
+        the grids, so the lineage shares what it has ruled out.
+        """
+        for side, inside, attr in (
+            (self.layout.feed_grid, s.in_feeding_zone, "feed_elim"),
+            (self.layout.pred_grid, s.in_predator_zone, "pred_elim"),
+        ):
+            if not side:
+                continue
+            cell = OCEAN_SIZE / side
+            margin = 0.7 * cell
+            elim = getattr(state, attr)
+            for idx in range(side * side):
+                if (elim >> idx) & 1:
+                    continue
+                centre = ((idx % side + 0.5) * cell, (idx // side + 0.5) * cell)
+                dist = hypot(*_delta(state.pos, centre))
+                if (
+                    inside
+                    and dist > ZONE_RADIUS + margin
+                    or not inside
+                    and dist < ZONE_RADIUS - margin
+                ):
+                    elim |= 1 << idx
+            setattr(state, attr, elim)
+
+    def _grid_waypoint(self, state: DRState) -> tuple[float, float] | None:
+        """Densest possible feeding-centre region (64+ B)."""
+        side = self.layout.feed_grid
+        if not side:
+            return None
+        cell = OCEAN_SIZE / side
+        best = None
+        best_score = None
+        for idx in range(side * side):
+            if (state.feed_elim >> idx) & 1:
+                continue
+            centre = ((idx % side + 0.5) * cell, (idx // side + 0.5) * cell)
+            if hypot(*_delta((0.0, 0.0), centre)) < _MIN_ZONE_SEPARATION:
+                continue
+            dist = hypot(*_delta(state.pos, centre))
+            if dist < 2 * _WAYPOINT_REACHED:
+                continue
+            i, j = idx % side, idx // side
+            density = 0
+            for di in (-1, 0, 1):
+                for dj in (-1, 0, 1):
+                    n = ((j + dj) % side) * side + (i + di) % side
+                    if not (state.feed_elim >> n) & 1:
+                        density += 1
+            score = (density, -dist)
+            if best_score is None or score > best_score:
+                best, best_score = centre, score
+        if best is None:
+            return None
+        jitter = cell / 4.0
+        return (
+            wrap(best[0] + self.rng.uniform(-jitter, jitter)),
+            wrap(best[1] + self.rng.uniform(-jitter, jitter)),
+        )
+
     def _seek_feeding(
         self, state: DRState, velocities: dict[int, tuple[float, float]]
     ) -> int:
@@ -659,19 +919,29 @@ class DeadReckoningBrain:
         here = hypot(*_delta(state.pos, state.feed))
         from_breed = hypot(*_delta((0.0, 0.0), state.feed))
         if here < _WAYPOINT_REACHED or from_breed < _MIN_ZONE_SEPARATION:
-            while True:
-                waypoint = (
-                    self.rng.uniform(0, OCEAN_SIZE),
-                    self.rng.uniform(0, OCEAN_SIZE),
-                )
-                if (
-                    hypot(*_delta((0.0, 0.0), waypoint)) >= _MIN_ZONE_SEPARATION
-                    and hypot(*_delta(state.pos, waypoint)) >= 2 * _WAYPOINT_REACHED
-                ):
-                    break
-            state.feed = waypoint
+            if (
+                self.layout.feed_grid
+                and (grid_wp := self._grid_waypoint(state)) is not None
+            ):
+                state.feed = grid_wp
+            else:
+                while True:
+                    waypoint = (
+                        self.rng.uniform(0, OCEAN_SIZE),
+                        self.rng.uniform(0, OCEAN_SIZE),
+                    )
+                    if (
+                        hypot(*_delta((0.0, 0.0), waypoint)) >= _MIN_ZONE_SEPARATION
+                        and hypot(*_delta(state.pos, waypoint)) >= 2 * _WAYPOINT_REACHED
+                    ):
+                        break
+                state.feed = waypoint
         route = plan_route(
-            state.pos, [state.feed], velocities, state.pred, self.predator_weight
+            state.pos,
+            [state.feed],
+            velocities,
+            state.pred,
+            self.predator_weight,
         )
         return route.depth if route else int(Depth.SURFACE)
 
@@ -691,31 +961,67 @@ class DeadReckoningBrain:
 
         if s.season == Season.SUMMER:
             if s.in_feeding_zone:
-                return _dwell(state.pos, state.feed, velocities, state.pred)
+                return _dwell(
+                    state.pos,
+                    state.feed,
+                    velocities,
+                    state.pred,
+                    strong_anchor=self.strong_anchor,
+                )
             return self._seek_feeding(state, velocities)
 
         hover = hypot(*_min_drift(velocities)) < 1e-6
         if to_breed:
             if s.in_breeding_zone:
-                return _dwell(state.pos, breed, velocities, state.pred)
+                return _dwell(
+                    state.pos,
+                    breed,
+                    velocities,
+                    state.pred,
+                    strong_anchor=self.strong_anchor,
+                )
             early = s.season == Season.FALL and s.in_feeding_zone and hover
             if early:
                 route = self._route(state, breed, velocities)
                 days_left = _FIRST_WINTER_DAY - s.day_of_year
                 if route.days + self.route_margin < days_left:
-                    return _dwell(state.pos, state.feed, velocities, state.pred)
+                    return _dwell(
+                        state.pos,
+                        state.feed,
+                        velocities,
+                        state.pred,
+                        strong_anchor=self.strong_anchor,
+                    )
             return self._route(state, breed, velocities).depth
 
         # Nothing left to spawn: the next deadline is the start of summer.
         if s.in_feeding_zone and hover:
-            return _dwell(state.pos, state.feed, velocities, state.pred)
+            return _dwell(
+                state.pos,
+                state.feed,
+                velocities,
+                state.pred,
+                strong_anchor=self.strong_anchor,
+            )
         if not state.feed_known:
             return self._seek_feeding(state, velocities)
         route = self._route(state, state.feed, velocities)
         if s.in_breeding_zone:
             days_left = (_FIRST_SUMMER_DAY - s.day_of_year) % DAYS_PER_YEAR
             if route.days + self.route_margin < days_left:
-                return _dwell(state.pos, breed, velocities, state.pred)
+                return _dwell(
+                    state.pos,
+                    breed,
+                    velocities,
+                    state.pred,
+                    strong_anchor=self.strong_anchor,
+                )
         if s.in_feeding_zone:
-            return _dwell(state.pos, state.feed, velocities, state.pred)
+            return _dwell(
+                state.pos,
+                state.feed,
+                velocities,
+                state.pred,
+                strong_anchor=self.strong_anchor,
+            )
         return route.depth
