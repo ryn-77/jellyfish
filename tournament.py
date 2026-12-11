@@ -6,8 +6,12 @@
     uv run tournament.py summary                   # leaderboards + CSV
 
 Design notes
-- A run is one ocean + one setting of (M, J, S). All groups play it at once in
-  the same ocean, from the same start spots, like `main.py --players 1 ... 10`.
+- A run is one ocean + one setting of (M, J, S). All groups play it in the
+  same ocean, from the same start spots, like `main.py --players 1 ... 10`.
+  Groups never interact and every random stream is keyed by the group, so the
+  runner simulates each group of a run as its own job: the results are the
+  same as simulating them together, but a slow group no longer holds up the
+  others, and the longest job is one group instead of ten.
 - Players never learn T, so a 15-year run passes through exactly the same
   states as a 2-, 5- or 10-year run. We therefore simulate only the longest
   time and record results at every checkpoint in TIMES_YEARS (4x less work).
@@ -45,9 +49,9 @@ RESULTS = OUT / "results.jsonl"
 # From the whiteboard. Edit here to change the tournament.
 GROUPS = [str(i) for i in range(1, 11)]
 MEMORY = [1, 2, 3, 4, 5, 8, 16, 32, 64, 256, 1024]
-INITIAL_J = [10, 40, 100]
+INITIAL_J = [10]  # whiteboard: 10, 40, 100
 TIMES_YEARS = [2, 5, 10, 15]  # checkpoints of a single run
-LIFETIME_YEARS = [1, 1.5, 2, 15]
+LIFETIME_YEARS = [2]  # whiteboard: 1, 1.5, 2, 15
 RANDOM_SEEDS = [1, 2, 3, 4, 5]  # "random seed" oceans: zones + currents from seed
 RUNS_PER_OCEAN = 1  # repeats per ocean; each changes start spots, predation, rng
 CUTOFF = 10_000  # a group stops once its population reaches this
@@ -67,10 +71,10 @@ def grid() -> list[dict]:
         {"map": m, "seed": 0} for m in named_maps()
     ]
     runs = []
-    for ocean, run, m, j, s in itertools.product(
-        oceans, range(RUNS_PER_OCEAN), MEMORY, INITIAL_J, LIFETIME_YEARS
+    for ocean, run, m, j, s, g in itertools.product(
+        oceans, range(RUNS_PER_OCEAN), MEMORY, INITIAL_J, LIFETIME_YEARS, GROUPS
     ):
-        spec = {**ocean, "run": run, "memory": m, "J": j, "S": s}
+        spec = {**ocean, "run": run, "memory": m, "J": j, "S": s, "groups": [g]}
         spec["key"] = run_key(spec)
         runs.append(spec)
     # Deterministic shuffle: spreads slow configurations across workers/shards.
@@ -80,7 +84,8 @@ def grid() -> list[dict]:
 
 def run_key(spec: dict) -> str:
     ocean = spec["map"] or f"seed{spec['seed']}"
-    return f"{ocean}|run{spec['run']}|M{spec['memory']}|J{spec['J']}|S{spec['S']}"
+    key = f"{ocean}|run{spec['run']}|M{spec['memory']}|J{spec['J']}|S{spec['S']}"
+    return key + "|g" + ",".join(spec["groups"])
 
 
 # -------------------------------------------------------------------- run
@@ -121,7 +126,7 @@ def build(spec: dict, days: int, crashed: dict):
         max_population=2 * CUTOFF,  # never binds: groups stop at CUTOFF
     )
     groups = []
-    for i, key in enumerate(GROUPS):
+    for key in spec.get("groups", GROUPS):
         # seeds use the group key, not its slot, so results don't depend on
         # which other groups are playing
         try:
@@ -135,7 +140,7 @@ def build(spec: dict, days: int, crashed: dict):
             continue
         groups.append(
             Group(
-                index=i,
+                index=GROUPS.index(key),
                 key=key,
                 name=f"Group {key}",
                 player=player,
@@ -258,7 +263,7 @@ def cmd_plan(ns) -> None:
         f"\n      groups {GROUPS}"
     )
     print(
-        f"runs: {len(runs)} ({len(runs) - len(done & {r['key'] for r in runs})} left)"
+        f"jobs (one group each): {len(runs)} ({len(runs) - len(done & {r['key'] for r in runs})} left)"
     )
 
 
@@ -275,7 +280,7 @@ def cmd_run(ns) -> None:
         runs = runs[: ns.limit]
     done = done_keys()
     todo = [r for r in runs if r["key"] not in done]
-    print(f"{len(todo)} runs to do ({len(runs) - len(todo)} already done)", flush=True)
+    print(f"{len(todo)} jobs to do ({len(runs) - len(todo)} already done)", flush=True)
     if not todo:
         return
     OUT.mkdir(parents=True, exist_ok=True)
@@ -378,7 +383,7 @@ def cmd_summary(ns) -> None:
         w.writeheader()
         w.writerows(flat)
 
-    lines = [f"# Tournament summary ({len(rows)} runs)", ""]
+    lines = [f"# Tournament summary ({len(rows)} jobs)", ""]
     status = defaultdict(lambda: defaultdict(int))
     for r in rows:
         if r["status"] != "ok":

@@ -15,14 +15,16 @@ a Cloud Storage bucket every 10 minutes. When a VM finishes, it stops itself.
 | Runs per ocean   | 1 (`RUNS_PER_OCEAN`; more repeats change start spots,    |
 |                  | predation and rng on the same ocean)                     |
 | Memory M (bytes) | 1, 2, 3, 4, 5, 8, 16, 32, 64, 256, 1024                  |
-| Initial J        | 10, 40, 100                                              |
-| Lifetime S (yrs) | 1, 1.5, 2, 15                                            |
+| Initial J        | 10 (whiteboard also has 40, 100)                         |
+| Lifetime S (yrs) | 2 (whiteboard also has 1, 1.5, 15)                       |
 | Time T (yrs)     | 2, 5, 10, 15: checkpoints of one 15-year run             |
-| Groups           | all 10 together in the same ocean, from the same spots   |
+| Groups           | all 10 in the same ocean, from the same spots            |
 | Cutoff           | a group stops at 10,000 jellyfish (counts as alive)      |
 
-That is 22 oceans × 1 × 11 × 3 × 4 = **2,904 runs**, each with all 10
-groups. To change the grid, edit the constants at the top of
+That is 22 oceans × 11 memory sizes = **242 runs**, each with all 10
+groups. Groups never interact, so each group of a run is simulated as its
+own job (2,420 jobs, same results as simulating them together): a slow group
+can't hold up the others. To change the grid, edit the constants at the top of
 `tournament.py` and push. `uv run tournament.py plan` prints the count.
 
 ## How long it takes
