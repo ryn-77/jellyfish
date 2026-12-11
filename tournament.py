@@ -54,6 +54,9 @@ TIMES_YEARS = [2, 5, 10, 15]  # checkpoints of a single run
 LIFETIME_YEARS = [2]  # whiteboard: 1, 1.5, 2, 15
 RANDOM_SEEDS = [1, 2, 3, 4, 5]  # "random seed" oceans: zones + currents from seed
 RUNS_PER_OCEAN = 1  # repeats per ocean; each changes start spots, predation, rng
+# --full: everything on the whiteboard (jobs already done above are reused)
+FULL_INITIAL_J = [10, 40, 100]
+FULL_LIFETIME_YEARS = [1, 1.5, 2, 15]
 CUTOFF = 10_000  # a group stops once its population reaches this
 GROUP_TIME_LIMIT_S = 3 * 3600  # act() time per group per run before it is stopped
 
@@ -508,12 +511,17 @@ def _median(xs):
 
 
 def main() -> None:
-    global OUT, RESULTS
+    global OUT, RESULTS, INITIAL_J, LIFETIME_YEARS
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("plan", "run"):
         sp = sub.add_parser(name)
         sp.add_argument("--shard", help="k/n: run only every n-th run, starting at k")
+        sp.add_argument(
+            "--full",
+            action="store_true",
+            help="whole whiteboard grid: J 10/40/100 and lifetime 1/1.5/2/15",
+        )
         if name == "run":
             sp.add_argument("--workers", type=int, default=os.cpu_count())
             sp.add_argument("--limit", type=int, help="only the first N runs (testing)")
@@ -529,6 +537,8 @@ def main() -> None:
     ns = p.parse_args()
     OUT = pathlib.Path(ns.out).resolve()
     RESULTS = OUT / "results.jsonl"
+    if getattr(ns, "full", False):
+        INITIAL_J, LIFETIME_YEARS = FULL_INITIAL_J, FULL_LIFETIME_YEARS
     {"plan": cmd_plan, "run": cmd_run, "summary": cmd_summary}[ns.cmd](ns)
 
 
