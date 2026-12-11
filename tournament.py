@@ -359,6 +359,16 @@ def flat_rows(rows: list[dict]) -> list[dict]:
 
 def cmd_summary(ns) -> None:
     rows = load()
+    # While the tournament is still running, some groups have finished more
+    # runs than others. Ranking them on different runs would be unfair, so by
+    # default only runs that every group has finished are compared.
+    run_id = lambda r: r["key"].rsplit("|g", 1)[0]
+    have = defaultdict(set)
+    for r in rows:
+        have[run_id(r)].update((r.get("groups") or {}).keys())
+    complete = {k for k, gs in have.items() if set(GROUPS) <= gs}
+    if not ns.include_partial:
+        rows = [r for r in rows if run_id(r) in complete]
     flat = flat_rows(rows)
     OUT.mkdir(parents=True, exist_ok=True)
     with (OUT / "results.csv").open("w", newline="") as f:
@@ -383,7 +393,19 @@ def cmd_summary(ns) -> None:
         w.writeheader()
         w.writerows(flat)
 
-    lines = [f"# Tournament summary ({len(rows)} jobs)", ""]
+    total = len(grid()) // len(GROUPS)
+    lines = [
+        f"# Tournament summary: {len(complete)} of {total} runs complete",
+        "",
+        (
+            "Every group is compared on the same runs: only runs that all "
+            f"{len(GROUPS)} groups have finished are included."
+            if not ns.include_partial
+            else "Includes unfinished runs, so groups may be compared on "
+            "different runs."
+        ),
+        "",
+    ]
     status = defaultdict(lambda: defaultdict(int))
     for r in rows:
         if r["status"] != "ok":
@@ -482,7 +504,12 @@ def main() -> None:
             sp.add_argument("--workers", type=int, default=os.cpu_count())
             sp.add_argument("--limit", type=int, help="only the first N runs (testing)")
             sp.add_argument("--progress", type=int, default=25)
-    sub.add_parser("summary")
+    sp = sub.add_parser("summary")
+    sp.add_argument(
+        "--include-partial",
+        action="store_true",
+        help="also count runs that not every group has finished",
+    )
     for sp in sub.choices.values():
         sp.add_argument("--out", default=str(OUT), help="results folder")
     ns = p.parse_args()
