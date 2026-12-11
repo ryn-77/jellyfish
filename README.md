@@ -49,6 +49,13 @@ uv run main.py -h                                  # all options
 | `--max_population` | `2000`  | Per-group cap; extra births are skipped (and counted).              |
 | `--map_path`       | none    | JSON under `maps/` fixing zones and/or current headings.            |
 
+### Tournament
+
+`tournament.py` runs every group over the full grid of memory sizes,
+initial populations, lifetimes, times and maps. See
+[cloud/README.md](cloud/README.md) for the grid and for running it on Google
+Cloud.
+
 ### GUI controls
 
 | Key           | Action                                    |
