@@ -391,7 +391,21 @@ def cmd_summary(ns) -> None:
             ],
         )
         w.writeheader()
-        w.writerows(flat)
+        # group (numerically), then map, then the settings within a map
+        w.writerows(
+            sorted(
+                flat,
+                key=lambda r: (
+                    int(r["group"]),
+                    r["ocean"],
+                    r["run"],
+                    r["memory"],
+                    r["J"],
+                    r["S"],
+                    r["T"],
+                ),
+            )
+        )
 
     total = len(grid()) // len(GROUPS)
     lines = [
